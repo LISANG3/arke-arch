@@ -1,0 +1,1449 @@
+//! Abstraction over the OS shell. The real implementation is in `platform/windows.rs`; tests use a fake.
+//!
+//! Methods that block or run third-party code (`load_places`, `open`) must be called off the UI thread.
+//! Pure methods (`expand_env`, `format_time`) are fine on the UI thread.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use arke_core::failure::FailReason;
+use rust_i18n::t;
+
+pub(crate) use crate::platform::menu_handler;
+pub(crate) use menu_handler::{
+    COMMAND_OWNER, HandlerKind, MenuHandler, SEND_TO, VERB_OWNER, item_kind_known, kind_matches,
+};
+
+// What platform calls fail with (`platform/error.rs`); [`ShellError`] has the text for it.
+pub(crate) use crate::platform::error::{EjectError, NetError, PlatformError};
+
+// What a drive's disc is (`platform/disc.rs`).
+pub(crate) use crate::platform::disc::DiscMedia;
+
+// The data the platform layer works with (`platform/types.rs`).
+#[cfg(test)]
+pub(crate) use crate::platform::types::Holder;
+pub(crate) use crate::platform::types::{
+    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers, FileDetails,
+    FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
+    PdfRender, PickRequest, Placed, PutBack, RecycledItem, Seen, SettledOp, ShellMenu,
+    ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
+};
+
+/// The system window GPUI draws `window` in, where the platform has one.
+pub(crate) fn window_ref(window: &gpui::Window) -> Option<WindowRef> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(WindowRef::from_raw(h.hwnd.get())),
+        _ => None,
+    }
+}
+
+/// `paths` split into the groups that are opened by one call (#747): files in the same folder
+/// with the same `key` (what decides the program they open with: the file type's handler). A
+/// file with no key opens alone. Groups, and the files in them, keep the order of `paths`. Pure.
+pub(crate) fn open_groups<K: Eq>(
+    paths: &[PathBuf],
+    mut key: impl FnMut(&Path) -> Option<K>,
+) -> Vec<Vec<PathBuf>> {
+    type Own<K> = (Option<PathBuf>, K);
+    let mut groups: Vec<(Option<Own<K>>, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        let own = key(path).map(|k| (path.parent().map(Path::to_path_buf), k));
+        match own {
+            Some(own) => {
+                if let Some((_, files)) = groups
+                    .iter_mut()
+                    .find(|(group, _)| group.as_ref() == Some(&own))
+                {
+                    files.push(path.clone());
+                } else {
+                    groups.push((Some(own), vec![path.clone()]));
+                }
+            }
+            None => groups.push((None, vec![path.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, files)| files).collect()
+}
+
+/// Whether opening `path` runs it (a program, a script, an installer, a shortcut) rather than
+/// handing it to a viewer: these are never opened together with others (#747), each starts on its
+/// own as before. By extension, case-insensitive; no extension counts too. Pure.
+pub(crate) fn runs_itself(path: &Path) -> bool {
+    path.extension().is_none_or(|ext| {
+        [
+            "exe",
+            "com",
+            "bat",
+            "cmd",
+            "msi",
+            "msix",
+            "appx",
+            "scr",
+            "ps1",
+            "vbs",
+            "js",
+            "wsf",
+            "lnk",
+            "url",
+            "cpl",
+            "msc",
+            "jar",
+            "reg",
+            "inf",
+            "appref-ms",
+        ]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+/// The localized reason a share could not be connected, disconnected or mapped, for Arke's dialog
+/// and notices.
+pub(crate) fn net_error_text(error: &NetError) -> String {
+    match error {
+        NetError::BadLogin => t!("net.bad_login").into_owned(),
+        NetError::Conflict => t!("net.conflict").into_owned(),
+        NetError::NotFound => t!("net.not_found").into_owned(),
+        NetError::LetterUsed => t!("net.letter_used").into_owned(),
+        NetError::Os(e) => e.message().to_owned(),
+    }
+}
+
+/// The localized reason a drive could not be ejected, for the notice.
+pub(crate) fn eject_error_text(error: &EjectError) -> String {
+    match error {
+        EjectError::NotDrive => t!("eject.not_drive").into_owned(),
+        EjectError::NotFound => t!("eject.not_found").into_owned(),
+        EjectError::Busy => t!("eject.busy").into_owned(),
+        EjectError::BusyBy { name } => t!("eject.busy_by", name = name).into_owned(),
+        EjectError::Shell(reason) => reason.clone(),
+    }
+}
+
+/// Errors from [`Shell`] and its platform implementations (`win*.rs`). Display is the localized,
+/// user-facing text; callers put it in notices and banners as is.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ShellError {
+    /// A system call failed; shows the system's text for it.
+    #[error("{0}")]
+    Os(#[from] OsError),
+    /// A file system or process call failed.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// A path could not be turned into a shell item.
+    #[error("{}", t!("error.path", path = .path.display(), error = .source))]
+    Path {
+        /// The path that failed.
+        path: PathBuf,
+        /// Why the shell rejected it.
+        #[source]
+        source: OsError,
+    },
+    /// Launching was denied, usually by antivirus or policy blocking other programs.
+    #[error("{}", t!("error.open_blocked", error = .0.message()))]
+    OpenBlocked(#[source] OsError),
+    /// Not available on this shell (default trait implementations).
+    #[error("{}", t!("undo.unsupported"))]
+    Unsupported,
+    /// A required environment variable (named) is not set.
+    #[error("{0}")]
+    MissingEnv(&'static str),
+    /// Some items of a file operation failed while the rest completed. Each failure names its item
+    /// and why, in words the user can act on ("open in Word (PID 1234)").
+    #[error("{}", items_failed(.failed))]
+    Items {
+        /// The items that failed, in order.
+        failed: Vec<ItemFailure>,
+    },
+    /// Cancelled partway, after items had already failed or while one was half deleted: says so,
+    /// instead of a plain "cancelled" that would hide them.
+    #[error("{}", stopped(.partial.as_deref(), .failed))]
+    Stopped {
+        /// The item being deleted when it stopped, if part of it was already gone.
+        partial: Option<String>,
+        /// Items that failed before it stopped, in order.
+        failed: Vec<ItemFailure>,
+    },
+    /// Some items' cloud pin state could not be changed; one "name: reason" line each.
+    #[error("{}", cloud_failures(.failed))]
+    CloudPin {
+        /// Item names and why they failed, in order.
+        failed: Vec<(String, OsError)>,
+    },
+    /// A Recycle Bin item to put back or purge is no longer where it was recorded.
+    #[error("{}", t!("undo.missing", name = .name))]
+    Missing {
+        /// The item's name (or recorded location).
+        name: String,
+    },
+    /// Another program holds the clipboard.
+    #[error("{}", t!("clip.busy"))]
+    ClipboardBusy,
+    /// There are no files to put on (or read from) the clipboard.
+    #[error("{}", t!("clip.empty"))]
+    ClipboardEmpty,
+    /// Remote items that couldn't go on the clipboard as virtual files are too large to download
+    /// for it.
+    #[error("{}", t!("clip.remote_too_large"))]
+    RemoteClipTooLarge,
+    /// Clipboard memory could not be locked.
+    #[error("{}", t!("clip.lock_failed"))]
+    ClipboardLock,
+    /// Global memory for clipboard or drag data was not available.
+    #[error("HGLOBAL")]
+    GlobalMemory,
+    /// The thread that reads context menus could not start.
+    #[error("{}", t!("menu.thread_start_failed"))]
+    MenuThreadStart,
+    /// The context menu thread has exited.
+    #[error("{}", t!("menu.thread_gone"))]
+    MenuThreadGone,
+    /// The context menu thread did not reply.
+    #[error("{}", t!("menu.thread_no_reply"))]
+    MenuThreadNoReply,
+    /// The menu session was replaced or released before an item was invoked.
+    #[error("{}", t!("menu.expired"))]
+    MenuExpired,
+    /// The menu host process exited.
+    #[error("{}", t!("menu.host_gone"))]
+    HostGone,
+    /// The menu host process could not be started (blocked by antivirus or policy).
+    #[error("{}", t!("menu.host_blocked"))]
+    HostBlocked,
+    /// The menu host took too long and was stopped.
+    #[error("{}", t!("menu.host_timeout"))]
+    HostTimeout,
+    /// Error text reported by the menu host process (`shell_host.rs`).
+    #[error("{0}")]
+    Host(String),
+    /// A request to the menu host could not be encoded.
+    #[error("{0}")]
+    Encode(#[source] serde_json::Error),
+    /// Connecting to or disconnecting a network share failed.
+    #[error("{}", net_error_text(.0))]
+    Net(#[from] NetError),
+    /// A remote location (SFTP, WebDAV) failed.
+    #[error(transparent)]
+    Remote(#[from] arke_remote::RemoteError),
+    /// A Windows-only feature asked for on a remote location.
+    #[error("{}", t!("error.not_on_remote"))]
+    NotOnRemote,
+    /// Ejecting a drive failed.
+    #[error("{}", eject_error_text(.0))]
+    Eject(#[from] EjectError),
+    /// "Verify after copy" found copies that differ from their source ("path: reason" each).
+    #[error("{}", verify_failures(.failed))]
+    Verify {
+        /// Relative paths and what is wrong with each, in order.
+        failed: Vec<String>,
+    },
+}
+
+/// What went wrong with one item: "“a.txt” is in use by Microsoft Word (PID 1234)".
+pub(crate) fn failure_text(failure: &ItemFailure) -> String {
+    const APPS_SHOWN: usize = 2;
+    let name = failure.name();
+    let name = name.as_str();
+    match failure.reason {
+        FailReason::InUse if !failure.holders.is_empty() => {
+            let mut apps = failure
+                .holders
+                .iter()
+                .take(APPS_SHOWN)
+                .map(|h| t!("fail.app_pid", app = h.app, pid = h.pid).into_owned())
+                .collect::<Vec<_>>()
+                .join(&t!("ops.list_separator"));
+            if failure.holders.len() > APPS_SHOWN {
+                apps.push_str(&t!(
+                    "fail.more_apps",
+                    count = failure.holders.len() - APPS_SHOWN
+                ));
+            }
+            t!("fail.in_use_by", name = name, apps = apps)
+        }
+        FailReason::InUse => t!("fail.in_use", name = name),
+        FailReason::AccessDenied => t!("fail.access_denied", name = name),
+        FailReason::ReadOnly => t!("fail.read_only", name = name),
+        FailReason::PathTooLong => t!("fail.too_long", name = name),
+        FailReason::NoRecycleBin => t!("fail.no_recycle_bin", name = name),
+        FailReason::TooBigForBin => t!("fail.too_big_for_bin", name = name),
+        FailReason::BadName => t!("fail.bad_name", name = name),
+        FailReason::BadNameInside => t!("fail.bad_name_inside", name = name),
+        FailReason::DiskFull => t!("fail.disk_full", name = name),
+        FailReason::Offline => t!("fail.offline", name = name),
+        FailReason::NameTaken => t!("fail.name_taken", name = name),
+        FailReason::PropertiesLost => t!("fail.properties_lost", name = name),
+        FailReason::DriveGone => {
+            t!("error.path", path = name, error = t!("fail.drive_gone"))
+        }
+        FailReason::Gone | FailReason::Other => {
+            t!("error.path", path = name, error = failure.detail)
+        }
+    }
+    .into_owned()
+}
+
+/// The failure report: one item's reason, or a summary of several (see [`failures_summary`]),
+/// then what to do about it.
+pub(crate) fn items_failed(failed: &[ItemFailure]) -> String {
+    items_failed_in(failed, &[])
+}
+
+/// [`items_failed`] for an operation on `roots` (the items the user picked): a failure inside a
+/// picked folder is reported under that folder's name, not the name of the file deep inside it.
+pub(crate) fn items_failed_in(failed: &[ItemFailure], roots: &[PathBuf]) -> String {
+    let mut text = match failed {
+        [one]
+            if !is_internal_name(&one.name())
+                && !roots
+                    .iter()
+                    .any(|r| r != &one.path && arke_core::path::is_within(&one.path, r)) =>
+        {
+            failure_text(one)
+        }
+        many => failures_summary_text(&failures_summary(many, roots)),
+    };
+    let any = |reasons: &[FailReason]| failed.iter().any(|f| reasons.contains(&f.reason));
+    let hint = if any(&[FailReason::InUse]) {
+        Some(t!("fail.hint_close"))
+    } else if any(&[
+        FailReason::NoRecycleBin,
+        FailReason::TooBigForBin,
+        FailReason::BadName,
+        FailReason::BadNameInside,
+    ]) {
+        Some(t!("fail.hint_permanent"))
+    } else {
+        None
+    };
+    if let Some(hint) = hint {
+        text.push_str(&t!("fail.sentence_gap"));
+        text.push_str(&hint);
+    }
+    text
+}
+
+/// Every failed item of a summarized failure, one line each ("a.txt is in use by Word"), and
+/// whether the full list is open: the toast and the operation center show a summary and offer
+/// this list behind it (#575).
+#[derive(Clone, Debug)]
+pub(crate) struct FailureList {
+    pub(crate) lines: Arc<[String]>,
+    pub(crate) open: bool,
+}
+
+/// The full list behind the summary of `error`: `None` unless more than one item failed (one
+/// failure is told whole already).
+pub(crate) fn failure_list(error: &ShellError) -> Option<FailureList> {
+    let (ShellError::Items { failed } | ShellError::Stopped { failed, .. }) = error else {
+        return None;
+    };
+    (failed.len() > 1).then(|| FailureList {
+        lines: failed.iter().map(failure_text).collect(),
+        open: false,
+    })
+}
+
+/// Most names a failure summary lists before "and N more".
+const SUMMARY_NAMES: usize = 3;
+
+/// What a batch of failures comes down to, for one readable line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FailureSummary {
+    /// How many items failed (every one, including those whose names aren't shown).
+    pub(crate) count: usize,
+    /// The reason most of them share (the first one to appear on a tie).
+    pub(crate) reason: FailReason,
+    /// The system's text for the first failure with that reason.
+    pub(crate) detail: String,
+    /// Names the user knows, at most [`SUMMARY_NAMES`], without repeats.
+    pub(crate) names: Vec<String>,
+    /// Known names left out of `names`.
+    pub(crate) more: usize,
+}
+
+/// Whether `name` is one the user never gave the item: a Recycle Bin storage name (`$R...`,
+/// `$I...`), a temporary file, or a hash (a long run of hex digits, as caches name their files).
+/// These say nothing to the user, so reports leave them out; the log has them.
+pub(crate) fn is_internal_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'$' && matches!(bytes[1], b'R' | b'I' | b'r' | b'i') {
+        return true;
+    }
+    if name.starts_with("~$")
+        || name.ends_with('~')
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tmp"))
+    {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.len() >= 12
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || c == b'-' || c == b'_')
+        && stem.bytes().any(|c| c.is_ascii_digit())
+        && stem.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Counts `failed`, finds their most common reason and picks the names worth showing. A failure
+/// inside one of `roots` counts under that root's name.
+pub(crate) fn failures_summary(failed: &[ItemFailure], roots: &[PathBuf]) -> FailureSummary {
+    let mut reasons: Vec<(FailReason, usize)> = Vec::new();
+    for f in failed {
+        match reasons.iter_mut().find(|(r, _)| *r == f.reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((f.reason, 1)),
+        }
+    }
+    // The first of the most common: `max_by_key` would take the last on a tie.
+    let reason = reasons
+        .iter()
+        .fold(None::<(FailReason, usize)>, |best, &(r, n)| match best {
+            Some((_, m)) if m >= n => best,
+            _ => Some((r, n)),
+        })
+        .map_or(FailReason::Other, |(r, _)| r);
+    let detail = failed
+        .iter()
+        .find(|f| f.reason == reason && !f.detail.is_empty())
+        .map_or_else(String::new, |f| f.detail.clone());
+    let mut known: Vec<String> = Vec::new();
+    for f in failed {
+        let name = roots
+            .iter()
+            .find(|r| arke_core::path::is_within(&f.path, r))
+            .map_or_else(
+                || f.name(),
+                |r| {
+                    r.file_name().map_or_else(
+                        || r.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    )
+                },
+            );
+        if !name.is_empty() && !is_internal_name(&name) && !known.contains(&name) {
+            known.push(name);
+        }
+    }
+    let more = known.len().saturating_sub(SUMMARY_NAMES);
+    known.truncate(SUMMARY_NAMES);
+    FailureSummary {
+        count: failed.len(),
+        reason,
+        detail,
+        names: known,
+        more,
+    }
+}
+
+/// "3 items failed: no permission (a.txt, b.txt and 1 more)".
+fn failures_summary_text(summary: &FailureSummary) -> String {
+    let why = match summary.reason {
+        FailReason::InUse => t!("fail.why_in_use").into_owned(),
+        FailReason::AccessDenied => t!("fail.why_denied").into_owned(),
+        FailReason::ReadOnly => t!("fail.why_read_only").into_owned(),
+        FailReason::PathTooLong => t!("fail.why_too_long").into_owned(),
+        FailReason::NoRecycleBin | FailReason::TooBigForBin => t!("fail.why_no_bin").into_owned(),
+        FailReason::BadName | FailReason::BadNameInside => t!("fail.why_bad_name").into_owned(),
+        FailReason::DiskFull => t!("fail.why_disk_full").into_owned(),
+        FailReason::Offline => t!("fail.why_offline").into_owned(),
+        FailReason::NameTaken => t!("fail.why_name_taken").into_owned(),
+        FailReason::PropertiesLost => t!("fail.why_properties_lost").into_owned(),
+        FailReason::Gone => t!("fail.why_gone").into_owned(),
+        FailReason::DriveGone => t!("fail.drive_gone").into_owned(),
+        FailReason::Other if summary.detail.is_empty() => t!("fail.why_other").into_owned(),
+        FailReason::Other => summary.detail.trim_end_matches('.').to_owned(),
+    };
+    let list = if summary.names.is_empty() {
+        why
+    } else {
+        let mut names = summary.names.join(&t!("ops.list_separator"));
+        if summary.more > 0 {
+            names.push_str(&t!("fail.more_items", count = summary.more));
+        }
+        t!("fail.why_names", why = why, names = names).into_owned()
+    };
+    tn!("fail.many", summary.count, list = list).into_owned()
+}
+
+/// "Stopped before the end. “x” was only partly deleted; … 1 item failed: …".
+fn stopped(partial: Option<&str>, failed: &[ItemFailure]) -> String {
+    let mut parts = vec![t!("fail.stopped").into_owned()];
+    if let Some(name) = partial {
+        parts.push(t!("fail.partly_deleted", name = name).into_owned());
+    }
+    if !failed.is_empty() {
+        parts.push(items_failed(failed));
+    }
+    parts.join(&t!("fail.sentence_gap"))
+}
+
+/// "Copies don't match: a.txt (different content), ..." with at most five names.
+fn verify_failures(failed: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut names = failed
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if failed.len() > SHOWN {
+        names.push_str(&t!("verify.more", count = failed.len() - SHOWN));
+    }
+    tn!("verify.failed", failed.len(), names = names).into_owned()
+}
+
+#[cfg(windows)]
+impl From<windows::core::Error> for ShellError {
+    fn from(e: windows::core::Error) -> Self {
+        Self::Os(e.into())
+    }
+}
+
+/// A platform call's failure, with the text Arke shows for it.
+impl From<PlatformError> for ShellError {
+    fn from(e: PlatformError) -> Self {
+        match e {
+            PlatformError::Os(e) => Self::Os(e),
+            PlatformError::Io(e) => Self::Io(e),
+            PlatformError::Path { path, source } => Self::Path { path, source },
+            PlatformError::Unsupported => Self::Unsupported,
+            PlatformError::Items { failed } => Self::Items { failed },
+            PlatformError::Stopped { partial, failed } => Self::Stopped { partial, failed },
+            PlatformError::Missing { name } => Self::Missing { name },
+            PlatformError::ClipboardBusy => Self::ClipboardBusy,
+            PlatformError::ClipboardEmpty => Self::ClipboardEmpty,
+            PlatformError::ClipboardLock => Self::ClipboardLock,
+            PlatformError::GlobalMemory => Self::GlobalMemory,
+            PlatformError::MenuThreadStart => Self::MenuThreadStart,
+            PlatformError::MenuThreadGone => Self::MenuThreadGone,
+            PlatformError::MenuThreadNoReply => Self::MenuThreadNoReply,
+            PlatformError::MenuExpired => Self::MenuExpired,
+            PlatformError::HostGone => Self::HostGone,
+            PlatformError::Host(text) => Self::Host(text),
+            PlatformError::Encode(e) => Self::Encode(e),
+            PlatformError::VirtualNone => {
+                std::io::Error::other(t!("ops.virtual_none").into_owned()).into()
+            }
+            PlatformError::DropRefused => {
+                std::io::Error::other(t!("ops.drop_refused").into_owned()).into()
+            }
+            PlatformError::VirtualFailed { name, error } => {
+                let error = Self::from(*error);
+                let message = t!("ops.virtual_failed", name = name, error = error).into_owned();
+                std::io::Error::other(message).into()
+            }
+        }
+    }
+}
+
+/// "name: reason" per failed item, one per line.
+fn cloud_failures(failed: &[(String, OsError)]) -> String {
+    failed
+        .iter()
+        .map(|(name, e)| format!("{name}: {}", e.message()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: PlaceKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaceKind {
+    Folder(KnownFolder),
+    /// `space` is (free, total) bytes, queried only for fixed local disks.
+    Drive {
+        remote: bool,
+        space: Option<(u64, u64)>,
+    },
+    /// A WSL distro (`\\wsl.localhost\<name>`). WSL only starts when it is opened.
+    Wsl,
+    /// Cloud sync folders such as OneDrive (sync roots registered with Windows).
+    Cloud,
+    /// A phone or other portable device (`mtp://`, #292).
+    Phone,
+}
+
+/// How cloud files are kept on this machine (`Shell::set_cloud_pin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudPin {
+    /// Always keep on this device; downloads anything not yet local.
+    Keep,
+    /// Free up space (online only).
+    Free,
+    /// Clear "always keep" and let the sync client decide.
+    Default,
+}
+
+/// Known folder kind; picks the sidebar icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownFolder {
+    Profile,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+}
+
+/// The operation that redoes `op` once its undo `undo` has run: it replays what actually completed
+/// (a move or recycle cancelled halfway redoes only the items it reached). `None` for operations
+/// that can't be redone (permanent delete).
+pub(crate) fn redo_of(op: &FileOp, undo: &Undo) -> Option<FileOp> {
+    let done: Vec<PathBuf> = match undo {
+        Undo::PutBack(items) => items.iter().map(|i| i.parent.join(&i.name)).collect(),
+        Undo::Remove(_) => Vec::new(),
+    };
+    let reached = |sources: &[PathBuf]| -> Vec<PathBuf> {
+        let kept: Vec<PathBuf> = sources
+            .iter()
+            .filter(|s| done.contains(s))
+            .cloned()
+            .collect();
+        if kept.is_empty() { done.clone() } else { kept }
+    };
+    match op {
+        FileOp::Move { sources, dest } => {
+            let sources = reached(sources);
+            (!sources.is_empty()).then(|| FileOp::Move {
+                sources,
+                dest: dest.clone(),
+            })
+        }
+        FileOp::Delete {
+            paths,
+            recycle: true,
+        } => {
+            let paths = reached(paths);
+            (!paths.is_empty()).then_some(FileOp::Delete {
+                paths,
+                recycle: true,
+            })
+        }
+        FileOp::Delete { recycle: false, .. } => None,
+        FileOp::RenameMany { items } => {
+            let items: Vec<_> = items
+                .iter()
+                .filter(|(path, _)| done.contains(path))
+                .cloned()
+                .collect();
+            (!items.is_empty()).then_some(FileOp::RenameMany { items })
+        }
+        // A copy cancelled halfway: copy again the sources whose copies were made (same name),
+        // or all of them when the copies were renamed ("x - Copy").
+        FileOp::Copy { sources, dest } => {
+            let made: Vec<&std::ffi::OsStr> = match undo {
+                Undo::Remove(paths) => paths.iter().filter_map(|p| p.file_name()).collect(),
+                Undo::PutBack(_) => Vec::new(),
+            };
+            let kept: Vec<PathBuf> = sources
+                .iter()
+                .filter(|s| s.file_name().is_some_and(|n| made.contains(&n)))
+                .cloned()
+                .collect();
+            Some(FileOp::Copy {
+                sources: if kept.is_empty() {
+                    sources.clone()
+                } else {
+                    kept
+                },
+                dest: dest.clone(),
+            })
+        }
+        FileOp::Rename { .. } | FileOp::NewFolder { .. } | FileOp::NewFile { .. } => {
+            Some(op.clone())
+        }
+    }
+}
+
+/// How a drag into another program (Windows drag and drop) ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragOutEnd {
+    /// Dropped in another program, or cancelled. Arke's drag ends too.
+    Finished,
+    /// Dragged back into an Arke window. Windows drag and drop is cancelled and Arke's own drag resumes
+    /// (the drop still picks move or copy as usual).
+    Returned,
+}
+
+/// `FILE_ATTRIBUTE_READONLY`.
+pub(crate) const ATTR_READONLY: u32 = 0x1;
+/// `FILE_ATTRIBUTE_HIDDEN`.
+pub(crate) const ATTR_HIDDEN: u32 = 0x2;
+
+/// Runs the item with `verb` ("properties", ...) from the classic Windows menu of `paths`. The
+/// menu process reads the menu, finds the item (including in submenus) and runs it, so third-party
+/// code stays in that process. `Ok(false)` when the menu has no such item. Background thread.
+pub(crate) fn run_menu_verb(
+    shell: &(impl Shell + ?Sized),
+    paths: &[PathBuf],
+    verb: &str,
+    owner: Option<WindowRef>,
+) -> Result<bool, ShellError> {
+    fn find(entries: &[ShellMenuEntry], verb: &str) -> Option<u32> {
+        entries.iter().find_map(|e| match e {
+            ShellMenuEntry::Item {
+                id, verb: Some(v), ..
+            } if v.eq_ignore_ascii_case(verb) => Some(*id),
+            ShellMenuEntry::Submenu { children, .. } => find(children, verb),
+            _ => None,
+        })
+    }
+    let menu = shell.shell_menu(paths, false, false)?;
+    let Some(id) = find(&menu.entries, verb) else {
+        shell.release_shell_menu(menu.session);
+        return Ok(false);
+    };
+    shell.invoke_shell_menu(menu.session, id, (0, 0), owner)?;
+    Ok(true)
+}
+
+pub(crate) trait Shell: Send + Sync + 'static {
+    /// Last access time and space on disk of an item. Reads attributes only: a cloud file that is
+    /// not on this device is never downloaded. Background thread.
+    fn file_details(&self, path: &Path) -> FileDetails {
+        let _ = path;
+        FileDetails::default()
+    }
+    /// Folders pinned to Quick Access in Windows' File Explorer, in Explorer's order. `None` when
+    /// they could not be read; `Some` of an empty list when none are pinned. Read only: Arke never
+    /// changes Windows' Quick Access. Background thread.
+    fn quick_access_pinned(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
+    /// Sets the attribute bits in `set` and clears those in `clear` on each of `paths`, leaving
+    /// every other bit alone. Stops at the first item that fails. Background thread.
+    fn set_attributes(&self, paths: &[PathBuf], set: u32, clear: u32) -> Result<(), ShellError> {
+        let _ = (paths, set, clear);
+        Err(ShellError::Unsupported)
+    }
+    /// Friendly name of the program a file opens with ("Notepad"). Background thread.
+    fn default_app(&self, path: &Path) -> Option<String> {
+        let _ = path;
+        None
+    }
+    /// Label, file system and cluster size of the drive at `root`. Background thread.
+    fn volume_info(&self, root: &Path) -> Option<VolumeInfo> {
+        let _ = root;
+        None
+    }
+    /// Whether the file came from the internet and carries the mark Windows warns about
+    /// (`Zone.Identifier`). Only looks for the mark; never for a cloud file that is not on this
+    /// device. Background thread.
+    fn is_blocked(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+    /// Removes the internet mark ("Unblock"). Background thread.
+    fn unblock(&self, path: &Path) -> Result<(), ShellError> {
+        let _ = path;
+        Err(ShellError::Unsupported)
+    }
+    /// Windows' own Properties window for `paths`, with the pages only Windows has (security,
+    /// sharing, previous versions, ...). Background thread.
+    fn show_properties(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
+        run_menu_verb(self, paths, "properties", owner).map(|_| ())
+    }
+    /// Known folders and drive letters. Background thread; must not probe network drives.
+    fn load_places(&self) -> Vec<Place>;
+    /// Requeries (free, total) bytes for these drives (sidebar usage bars). Only asks for volume info, reads no files;
+    /// drives that fail are omitted. Background thread.
+    fn disk_spaces(&self, roots: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
+        let _ = roots;
+        Vec::new()
+    }
+    /// Opens a file with its default program. Background thread (runs shell extensions and other third-party code).
+    /// `sort` is the order of the folder view it is opened from: viewers that step through the folder (Photos'
+    /// previous and next) follow it, as when opened from File Explorer. `None` outside a folder view.
+    fn open(&self, path: &Path, sort: Option<arke_core::SortSpec>) -> Result<(), ShellError>;
+    /// Opens several files with their default programs, handing the files that share a program to
+    /// it in one call, as File Explorer does for Enter on a selection (#747): a player gets them
+    /// as one playlist in one window instead of one window each. Returns the files that failed,
+    /// each with why. `paths` are files (not folders). Background thread, like [`Self::open`].
+    fn open_many(
+        &self,
+        paths: &[PathBuf],
+        sort: Option<arke_core::SortSpec>,
+    ) -> Vec<(PathBuf, ShellError)> {
+        paths
+            .iter()
+            .filter_map(|path| Some((path.clone(), self.open(path, sort).err()?)))
+            .collect()
+    }
+    /// Expands environment variables such as `%USERPROFILE%` and a leading `~`. Pure.
+    fn expand_env(&self, input: &str) -> String;
+    /// Local time for display. Pure.
+    fn format_time(&self, time: SystemTime) -> String;
+    /// Short time for list columns: time only for today and yesterday, month and day this year, full date otherwise. Pure.
+    fn format_time_short(&self, time: SystemTime) -> String {
+        self.format_time(time)
+    }
+
+    /// Runs a file operation and returns when it finishes or is cancelled. Background thread: it shows system
+    /// dialogs, loads shell extensions and may hit the network. `owner` is the dialog parent HWND.
+    fn file_op(&self, op: &FileOp, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError>;
+    /// Like `file_op`, also returning how to undo the completed part (including after a cancel). Background thread.
+    fn file_op_undoable(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        (self.file_op(op, owner), None)
+    }
+    /// Like `file_op_undoable` without the Windows progress window: progress goes to `progress` for Arke to draw,
+    /// and setting `progress.cancel` stops it. A copy or move goes under its items' own names: one whose name is
+    /// taken is refused, never replaced, and Windows shows no conflict dialog (`SettledOp::unchecked`). Background
+    /// thread.
+    fn file_op_tracked(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        let _ = progress;
+        self.file_op_undoable(op, owner)
+    }
+    /// Runs a copy or move whose name conflicts Arke has settled with the user (`explorer/conflicts.rs`): every
+    /// item lands where `op` says, nothing asks, and a target taken by anything the user didn't choose to replace
+    /// is refused and reported (`FailReason::NameTaken`), never written over. Otherwise as `file_op_tracked`.
+    /// Background thread.
+    fn file_op_settled(
+        &self,
+        op: &SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>);
+    /// Whether an operation on `paths` that was refused for lack of permission could go through
+    /// as administrator (#586): Arke doesn't run as administrator already, and they are all on
+    /// this computer (a network share or server has permissions of its own, and programs run as
+    /// administrator don't see mapped drives). Reads no file, so it is fine on the UI thread.
+    fn can_elevate(&self, paths: &[PathBuf]) -> bool {
+        let _ = paths;
+        false
+    }
+    /// Runs `op` as administrator: the system asks for permission (UAC), and that is the only
+    /// window. Progress goes to `progress`, and setting `progress.cancel` stops it before the next
+    /// item. Arke has settled every name conflict (`op` says where each item lands); an item whose
+    /// name is taken after that stops the operation rather than replacing anything. Nothing is
+    /// returned to undo: putting items back would need the permission again. Background thread.
+    fn file_op_elevated(
+        &self,
+        op: &SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        let _ = (op, owner, progress);
+        Err(ShellError::Unsupported)
+    }
+    /// Drags files into another program via Windows drag and drop; returns on drop or cancel with how it ended.
+    /// Call on the UI thread while the left button is down (the drag loop needs a thread with a window). No file system access.
+    /// `image` is the cursor image from [`Shell::drag_image`]; if it is not ready only the cursor shows.
+    /// `after_lost_press`: another program took the mouse in the middle of Arke's drag (Alt+Tab,
+    /// #326). Arke, now in the background, can't read whether the button is still down, so the
+    /// drag drops only once Windows has seen the button down (otherwise it is cancelled), and
+    /// coming back over Arke doesn't hand it back (Arke's own drag is over).
+    /// `offers` is what the program the drag ends in may do with them (the drop policy's
+    /// [`crate::explorer::drop_policy::Op::HandOut`]).
+    fn drag_out(
+        &self,
+        paths: &[PathBuf],
+        offers: DragOffers,
+        image: Option<&DragImage>,
+        after_lost_press: bool,
+    ) -> Result<DragOutEnd, ShellError> {
+        let _ = (paths, offers, image, after_lost_press);
+        Ok(DragOutEnd::Finished)
+    }
+    /// Whether another program's window is on top of `owner` at the cursor, such as a launcher
+    /// toolbar or an always-on-top window: a drag over it belongs to Windows drag and drop even
+    /// inside Arke's bounds (#128). UI thread, no file system access.
+    fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
+        let _ = owner;
+        false
+    }
+    /// The top-level window under the cursor and where the cursor is in its client area
+    /// (physical pixels), for a tab dropped outside its window. `None` when unknown: the caller
+    /// then works it out from window bounds. UI thread, no file system access.
+    fn window_at_cursor(&self) -> Option<(WindowRef, (i32, i32))> {
+        None
+    }
+    /// Builds the drag image. `base` is an existing thumbnail; falls back to the system icon. Background thread.
+    fn drag_image(
+        &self,
+        base: Option<arke_core::thumbs::Thumbnail>,
+        request: &DragImageRequest,
+    ) -> Option<DragImage> {
+        let _ = (base, request);
+        None
+    }
+    /// Undoes a file operation. Background thread (shows system conflict and confirmation dialogs).
+    fn undo(&self, undo: &Undo, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
+        let _ = (undo, owner);
+        Err(ShellError::Unsupported)
+    }
+    /// Like `undo` without the Windows progress window: progress goes to `progress` (drawn by the progress center),
+    /// and setting `progress.cancel` stops it. Background thread.
+    fn undo_tracked(
+        &self,
+        undo: &Undo,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        let _ = progress;
+        self.undo(undo, owner)
+    }
+    /// Recycle Bin contents across all drives, handed to `found` a few items at a time as they are
+    /// read (#660); `found` returns `false` to stop there. Read only. Background thread.
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<RecycledItem>) -> bool,
+    ) -> Result<(), ShellError> {
+        let _ = found;
+        Ok(())
+    }
+    /// Restores Recycle Bin items to their original location, recreating missing folders.
+    /// Windows asks if a file with the same name already exists. Background thread.
+    fn recycle_restore(
+        &self,
+        items: &[RecycledItem],
+        owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        let back = items
+            .iter()
+            .map(|item| PutBack {
+                now: item.now.clone(),
+                parent: item.from.clone(),
+                name: item.name.clone(),
+            })
+            .collect();
+        self.undo(&Undo::PutBack(back), owner)
+    }
+    /// Permanently deletes Recycle Bin items (their data and their bin records). Shows no Windows dialogs: the caller
+    /// confirms first, progress goes to `progress` and setting `progress.cancel` stops before the next item. Items that
+    /// fail are reported by name in `ShellError::Items` while the rest are still deleted. Background thread.
+    fn recycle_purge(
+        &self,
+        items: &[RecycledItem],
+        progress: &OpProgress,
+    ) -> Result<OpOutcome, ShellError> {
+        let _ = (items, progress);
+        Err(ShellError::Unsupported)
+    }
+    /// Puts files on the system clipboard and returns the resulting clipboard sequence number.
+    /// Background thread; retries while another program holds the clipboard.
+    fn set_clipboard_files(&self, files: &ClipboardFiles) -> Result<u32, ShellError>;
+    /// Reads files from the clipboard with the sequence number at read time; `None` if there are no files. Background thread.
+    fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError>;
+    /// Reads virtual files from the clipboard (Remote Desktop, Outlook attachments, files in a zip
+    /// folder), which have no `CF_HDROP` list on disk (#221); `None` if there are none. The
+    /// thread must be set up for it (`platform::sys::clipboard_thread`) for as long as the result
+    /// is used. Background thread.
+    fn clipboard_virtual_files(&self) -> Result<Option<crate::platform::VirtualDrop>, ShellError> {
+        Ok(None)
+    }
+    /// Puts remote items on the clipboard as virtual files (#529): other programs read their
+    /// bytes from the server as they paste. Returns the clipboard sequence number. Downloads and
+    /// lists nothing. Background thread.
+    fn set_clipboard_remote(
+        &self,
+        items: &Arc<crate::remote_shell::RemoteItems>,
+    ) -> Result<u32, ShellError> {
+        let _ = items;
+        Err(ShellError::Unsupported)
+    }
+    /// Whether the remote items [`Shell::set_clipboard_remote`] put there with sequence number
+    /// `seq` are still on the clipboard (programs reading a format can move the number on).
+    /// Does not open the clipboard or block; UI thread safe.
+    fn clipboard_is_remote(&self, seq: u32) -> bool {
+        let _ = seq;
+        false
+    }
+    /// Drags remote items into another program as virtual files, offering copy only; like
+    /// [`Shell::drag_out`]. Their listing must be made already. UI thread.
+    fn drag_out_remote(
+        &self,
+        items: &Arc<crate::remote_shell::RemoteItems>,
+        image: Option<&DragImage>,
+        after_lost_press: bool,
+    ) -> Result<DragOutEnd, ShellError> {
+        let _ = (items, image, after_lost_press);
+        Ok(DragOutEnd::Finished)
+    }
+    /// Clears the clipboard after a cut and paste, only if the sequence is still `seq` so later copies survive. Background thread.
+    fn clear_clipboard_if(&self, seq: u32);
+    /// Clipboard sequence number; changes on every content change. Does not open the clipboard or block; UI thread safe.
+    fn clipboard_seq(&self) -> u32;
+    /// Whether the clipboard has files, virtual ones included (format check only, clipboard not opened). UI thread safe.
+    fn clipboard_has_files(&self) -> bool;
+
+    /// Whether the path is on a local disk: internal, USB stick, SD card or RAM disk, but not a
+    /// network or optical drive (thumbnails, folder sizes and cloud status are local only). Background thread.
+    fn is_local_disk(&self, path: &Path) -> bool;
+    /// Whether the path is on an internal fixed disk (not removable). Background thread.
+    fn is_fixed_disk(&self, path: &Path) -> bool;
+    /// Whether deleting `path` can go to the Recycle Bin. Windows has none on network shares, USB
+    /// sticks and optical discs, and deletes there permanently. Reads local drive info only, so
+    /// it is fine on the UI thread.
+    fn has_recycle_bin(&self, path: &Path) -> bool {
+        let _ = path;
+        true
+    }
+    /// System icon (only requested for `.exe`, `.lnk`, `.ico`). Background thread (COM, may read the file).
+    fn file_icon(&self, path: &Path, size: u32) -> Option<arke_core::thumbs::Thumbnail>;
+
+    /// The icon Windows has for files of type `ext` (lowercase, no dot) from the program
+    /// registered for it; `None` when none is registered (the theme icon stays). Reads no file.
+    /// `px` is the physical size it will be drawn at (the system's own frame for it is used when
+    /// it has one; 0 for the largest available). Background thread.
+    fn type_icon(&self, _ext: &str, _px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        None
+    }
+
+    /// Windows' thumbnail of a video (a frame), fitted within `max_side`, made in a separate
+    /// process. Background thread; may take seconds. `Ok(None)`: the file has none. `Err`: none
+    /// could be asked for (the process can't start), which says nothing about the file.
+    fn video_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        let _ = (path, max_side);
+        Ok(None)
+    }
+
+    /// A video's or audio file's details (frame size, length, bitrate), from the system's
+    /// property handlers in a separate process, like [`Shell::video_thumbnail`]. Background
+    /// thread. `Ok(None)`: nothing known. `Err`: the process can't start.
+    fn media_details(
+        &self,
+        path: &Path,
+    ) -> Result<Option<arke_core::media_info::MediaDetails>, ShellError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Plays a video in Quick Look (#37), in a separate process (`video_host.rs`): the session's
+    /// reports say when it is ready, where each new frame is and whether it plays; dropping the
+    /// session closes it. Never waits (the process starts on a thread of its own), so the UI
+    /// thread may call it. `max` is the largest frame worth making, in device pixels. `None`:
+    /// videos can't be played here, and Quick Look shows the poster frame.
+    fn open_video(&self, path: &Path, max: (u32, u32)) -> Option<crate::video_host::VideoSession> {
+        let _ = (path, max);
+        None
+    }
+
+    /// The icon at `index` in an icon file or a program's resources (a folder's custom icon from
+    /// its `desktop.ini`; a negative index is a resource id), `px` pixels wide: the frame made for
+    /// that size, else the nearest larger one shrunk. Reads the file as data. Background thread.
+    fn icon_resource(
+        &self,
+        path: &Path,
+        index: i32,
+        px: u32,
+    ) -> Option<arke_core::thumbs::Thumbnail> {
+        let _ = (path, index, px);
+        None
+    }
+
+    /// "More options": reads the Windows context menu entries (including third-party shell extensions) for Arke to draw.
+    /// With `background`, `paths` is one folder and the menu is its empty-space menu (New, Open in Terminal, ...).
+    /// Shell extensions are loaded in a separate process (`shell_host.rs`), never in Arke itself. Background thread.
+    /// The menu object stays alive there; later calls invoke an entry or release it by `session`.
+    /// `extended`: Shift was held, so commands registered to show only then are included (#272).
+    fn shell_menu(
+        &self,
+        paths: &[PathBuf],
+        background: bool,
+        extended: bool,
+    ) -> Result<ShellMenu, ShellError>;
+    /// Whether "More options" can be prefetched when the context menu opens. Only possible out of process;
+    /// otherwise it is read when the user opens it.
+    fn shell_menu_prefetch(&self) -> bool {
+        true
+    }
+    /// Invokes entry `id` from [`Shell::shell_menu`]; the menu is released afterwards. `client_point` is where the
+    /// right click happened (physical pixels in Arke's client area); some commands open windows there. Background thread.
+    fn invoke_shell_menu(
+        &self,
+        session: u64,
+        id: u32,
+        client_point: (i32, i32),
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError>;
+    /// Releases the menu object when the menu closes without a choice. Fire and forget; UI thread safe.
+    fn release_shell_menu(&self, session: u64);
+    /// Fills and reads a submenu of menu `session` that was empty when the menu was read
+    /// ([`ShellMenuEntry::Submenu`]'s `lazy`), as it is opened. Its items are invoked through
+    /// `session` like the rest. Background thread.
+    fn fill_shell_submenu(
+        &self,
+        _session: u64,
+        _index: u32,
+    ) -> Result<Vec<ShellMenuEntry>, ShellError> {
+        Err(ShellError::Unsupported)
+    }
+    /// What kind of item a menu for `paths` is for, as packaged apps register their commands
+    /// (`win_menu_parts::item_kind`: `Directory`, `.txt`...). Background thread.
+    fn shell_menu_kind(&self, _paths: &[PathBuf], _background: bool) -> Option<String> {
+        None
+    }
+    /// Item types a packaged app's command (class id `{...}`) is registered for, from its
+    /// manifest (`platform/src/windows/packaged.rs`); empty when unknown. Background thread.
+    fn packaged_item_types(&self, _clsid: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Every packaged app's context menu command (`{...}`) registered for item kind `kind`
+    /// (`win_packaged::commands`). Background thread.
+    fn packaged_commands(&self, _kind: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Context menu extensions and registry commands that apply to `paths`, or the folder's
+    /// empty space (`platform/src/windows/menu_parts.rs`). Background thread.
+    fn shell_menu_handlers(
+        &self,
+        _paths: &[PathBuf],
+        _background: bool,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        Ok(Vec::new())
+    }
+    /// One extension's menu, read on its own beside the whole menu, and how long that took.
+    /// `group` is the Arke menu asking: older menus' extension menus are released. Invoked and
+    /// released like [`Shell::shell_menu`]'s. Background thread.
+    fn shell_menu_handler(
+        &self,
+        _paths: &[PathBuf],
+        _background: bool,
+        _extended: bool,
+        _handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
+        Err(ShellError::Unsupported)
+    }
+    /// The drag-and-drop handlers of the folder `folder` (`shellex\DragDropHandlers`), whose items
+    /// File Explorer adds to the menu of a drop there with the right button. Background thread.
+    fn shell_drop_handlers(
+        &self,
+        _folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        Ok(Vec::new())
+    }
+    /// One drag-and-drop handler's menu for `paths` let go on `folder`, and how long that took.
+    /// `group` is the Arke menu asking, as for [`Shell::shell_menu_handler`]; its items are
+    /// invoked and released the same way. Background thread.
+    fn shell_drop_handler(
+        &self,
+        _paths: &[PathBuf],
+        _folder: &Path,
+        _handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
+        Err(ShellError::Unsupported)
+    }
+    /// Puts text on the clipboard ("Copy path"). Background thread.
+    fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError>;
+    /// Opens in Windows Explorer, selecting the item when `select` is set. Background thread.
+    fn reveal_in_explorer(&self, path: &Path, select: bool) -> Result<(), ShellError>;
+    /// Hands the drive at `root` to File Explorer (a blank disc to burn, #470): while File
+    /// Explorer keeps opening folders on it, "Open folders in Arke" leaves them to it.
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        let _ = root;
+    }
+    /// Shortcut (`.lnk`) target and whether it is a folder. Uses the data stored in the link (`IShellLink`) without
+    /// touching the target, so disconnected network targets do not hang. `None` for non-file-system targets
+    /// (Control Panel, URLs, ...). Background thread.
+    fn shortcut_target(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        let _ = path;
+        None
+    }
+    /// Cloud files "Always keep on this device" / "Free up space", recursive for folders. The sync client does the
+    /// actual download or eviction. Background thread.
+    fn set_cloud_pin(&self, paths: &[PathBuf], pin: CloudPin) -> Result<(), ShellError> {
+        let _ = (paths, pin);
+        Err(ShellError::Unsupported)
+    }
+    /// Creates a shortcut in `dest` for each of `sources` (localized "<name> - Shortcut.lnk", numbered on collision)
+    /// and returns the created paths. Background thread.
+    fn create_shortcuts(
+        &self,
+        sources: &[PathBuf],
+        dest: &Path,
+    ) -> Result<Vec<PathBuf>, ShellError> {
+        let _ = (sources, dest);
+        Err(ShellError::Unsupported)
+    }
+    /// Whether File Explorer's "Show recently used files" is on (not `ShowRecent` = 0 and not
+    /// turned off by the "no recent documents history" policy). Home hides its recent files
+    /// when it is off. Reads the registry only. Background thread.
+    fn recent_files_enabled(&self) -> bool {
+        true
+    }
+    /// Recent files from the Windows recent list, newest first, at most `limit`; folders excluded.
+    /// Reads the stored link targets without touching them, so network files do not hang. Background thread.
+    fn recent_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
+        let _ = limit;
+        Vec::new()
+    }
+    /// Which physical drive `path` is on, for the operation queue: jobs on the same key run one
+    /// after another. The default is the volume (`E:`, or `\\server\share` for network shares). Background thread.
+    fn drive_key(&self, path: &Path) -> String {
+        arke_core::watches::volume_key(path).unwrap_or_default()
+    }
+    /// Whether the drive can be ejected (USB, memory card, optical, external disk). Fast enough to call while opening a menu.
+    fn is_ejectable(&self, root: &Path) -> bool {
+        let _ = root;
+        false
+    }
+    /// Whether the drive at `root` is an optical drive (CD, DVD, a mounted disc image): no disc
+    /// access, fast enough to call while opening a menu.
+    fn is_optical(&self, root: &Path) -> bool {
+        let _ = root;
+        false
+    }
+    /// Whether the drive at `root` is an optical drive holding a blank disc (or no disc, or a
+    /// readable one): a few cheap system calls, asked before opening a drive so a blank disc isn't
+    /// listed for many seconds (#470). Background thread.
+    fn disc_media(&self, root: &Path) -> DiscMedia {
+        let _ = root;
+        DiscMedia::NotOptical
+    }
+    /// Windows' Format dialog for the drive at `root`, owned by `owner`. Background thread (the
+    /// dialog is modal).
+    fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
+        let _ = (root, owner);
+        Err(ShellError::Unsupported)
+    }
+    /// Windows' Disk Cleanup for the drive at `root`. Background thread.
+    fn disk_cleanup(&self, root: &Path) -> Result<(), ShellError> {
+        let _ = root;
+        Err(ShellError::Unsupported)
+    }
+    /// Ejects a drive (Safely Remove Hardware). Returns the reason if it is in use. Background thread.
+    fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
+        let _ = root;
+        Err(ShellError::Unsupported)
+    }
+    /// Windows "Choose another app" dialog, as Explorer opens it, with "Always" (saved by
+    /// Windows itself, never by Arke). Background thread.
+    fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
+        let _ = (path, owner);
+        Err(ShellError::Unsupported)
+    }
+    fn open_terminal(&self, dir: &Path) -> Result<(), ShellError> {
+        let _ = dir;
+        Err(ShellError::Unsupported)
+    }
+    /// Runs a command line in `dir` (typing `cmd`, `powershell`, `bash`, `wt`, `code .` in the path bar, like Explorer's
+    /// address bar). The first word is the program (resolved via PATH and App Paths), the rest are arguments. Background thread.
+    fn run_in(&self, command_line: &str, dir: &Path) -> Result<(), ShellError> {
+        let _ = (command_line, dir);
+        Err(ShellError::Unsupported)
+    }
+    /// Starts `program` with `args` as its command line, as is (`external.rs` quotes the paths in
+    /// it): directly, never through a shell. Returns once it has started. Background thread.
+    fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
+        let _ = (program, args);
+        Err(ShellError::Unsupported)
+    }
+    /// Starts `program` (a program, a batch script or a shortcut to one) with `files` as its
+    /// arguments, as File Explorer does for files dropped on it (#458). Returns once it has
+    /// started. Background thread.
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        let _ = (program, files);
+        Err(ShellError::Unsupported)
+    }
+    /// Writes one line to the named pipe `pipe` (`\\.\pipe\...`) and closes it, for the external
+    /// preview program (`external.rs`). A pipe that doesn't exist is `Io` with `NotFound`, at
+    /// once; a busy one is waited for a short while. Background thread.
+    fn write_pipe(&self, pipe: &str, line: &str) -> Result<(), ShellError> {
+        let _ = (pipe, line);
+        Err(ShellError::Unsupported)
+    }
+    /// Local (year, month, day, hour, minute, second), for archive modification times. Pure.
+    fn local_parts(&self, time: SystemTime) -> Option<[u16; 6]> {
+        let _ = time;
+        None
+    }
+    /// Decodes non-UTF-8 archive entry names with the system ANSI code page (Big5 on Traditional Chinese Windows). Pure.
+    fn decode_ansi(&self, bytes: &[u8]) -> String;
+    /// The local drive holding `path` is solid state, where reading or writing many files at once
+    /// beats one after another (a zip is extracted on several threads). `false` when unknown.
+    /// Background thread.
+    fn solid_state(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Network location checks (probing servers, mapped drives). `None` disables probing and network folder tracking (tests).
+    fn net_probe(&self) -> Option<std::sync::Arc<dyn arke_core::net::NetProbe>> {
+        None
+    }
+    /// Connects to a share (log in, or map a drive letter). On failure returns a user-facing reason. Background thread.
+    /// The password is only used for this call and never persisted to the registry ("Reconnect at sign-in" is not set).
+    fn net_connect(&self, request: &NetConnect) -> Result<(), ShellError> {
+        let _ = request;
+        Err(ShellError::Unsupported)
+    }
+    /// Disconnects a network drive (`Z:\`). Background thread.
+    fn net_disconnect(&self, drive: &Path) -> Result<(), ShellError> {
+        let _ = drive;
+        Err(ShellError::Unsupported)
+    }
+    /// Start at Windows sign-in by adding or removing a shortcut in the user's Startup folder, no registry.
+    /// Background thread.
+    fn set_autostart(&self, on: bool) -> Result<(), ShellError> {
+        let _ = on;
+        Ok(())
+    }
+    /// Adds or removes Arke's Start menu shortcut (a file in the user's Start menu folder, no
+    /// registry). Background thread.
+    fn set_start_menu(&self, on: bool) -> Result<(), ShellError> {
+        let _ = on;
+        Ok(())
+    }
+    /// The ID Arke's windows go by on the taskbar (Windows: the AppUserModelID), `None` where
+    /// there is none.
+    fn taskbar_app_id(&self) -> Option<String> {
+        None
+    }
+    /// Gives Arke's pinned shortcuts [`Self::taskbar_app_id`] (Windows: those made before Arke
+    /// had it, #589), so they share the taskbar button of its windows; how many changed.
+    /// Background thread.
+    fn update_pinned_shortcuts(&self) -> Result<usize, ShellError> {
+        Ok(0)
+    }
+    /// Windows "Map network drive" dialog. Returns `true` if a drive was mapped, `false` on cancel. Background thread.
+    fn map_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
+        let _ = owner;
+        Ok(false)
+    }
+    /// Windows "Disconnect network drive" dialog. Returns `true` if a drive was disconnected. Background thread.
+    fn disconnect_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
+        let _ = owner;
+        Ok(false)
+    }
+    /// Windows "Open" dialog for one existing file, owned by `owner`; `None` on cancel. Shown in
+    /// a separate process so its shell extensions never load into Arke (`platform/src/windows/picker.rs`).
+    /// Blocks until the dialog closes; background thread.
+    fn pick_file(
+        &self,
+        request: &PickRequest,
+        owner: Option<WindowRef>,
+    ) -> Result<Option<PathBuf>, ShellError> {
+        let _ = (request, owner);
+        Err(ShellError::Unsupported)
+    }
+    /// Renders page `page` (0-based) of a PDF to fit within `max` (device pixels), with the
+    /// built-in Windows PDF renderer. Never call it on a cloud placeholder: reading would download
+    /// the file. Background thread.
+    fn render_pdf(&self, path: &Path, page: u32, max: (u32, u32)) -> Result<PdfRender, ShellError> {
+        let _ = (path, page, max);
+        Err(ShellError::Unsupported)
+    }
+    /// The first page of a PDF as a thumbnail fitted within `max_side`, for file lists. Where
+    /// the shell can, it renders in a separate process so a malformed file can't stall or crash
+    /// Arke; the default renders in this one. Background thread. `Ok(None)`: no thumbnail.
+    fn pdf_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        Ok(self
+            .render_pdf(path, 0, (max_side, max_side))
+            .ok()
+            .map(|r| r.image))
+    }
+    /// Sync state of one folder's items from the Cloud Files API. `items` are the names worth a
+    /// per-item read (local placeholders, see `Entry::wants_sync_check`). Reads attributes and
+    /// placeholder info only: nothing is downloaded and the sync client isn't woken. Background
+    /// thread.
+    fn cloud_scan(&self, dir: &Path, items: &[Arc<str>]) -> CloudScan {
+        let _ = (dir, items);
+        CloudScan::default()
+    }
+    /// Of `plain` (items of `dir`, a folder inside a sync root, whose listed attributes say they
+    /// aren't placeholders), the ones that really aren't (not synced), and the placeholders among
+    /// them the sync client hasn't marked in sync. A listing can give a placeholder without its
+    /// reparse point attribute (#319). Reads placeholder info only, nothing is downloaded.
+    /// Background thread.
+    fn cloud_verify(&self, dir: &Path, plain: Vec<Arc<str>>) -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+        let _ = dir;
+        (plain, Vec::new())
+    }
+    /// Of `items` in `dir` (inside a sync root; the flag is whether the item is a folder), the
+    /// ones the shell shows with sync arrows because they are uploading or hold something
+    /// uploading: a folder's own Cloud Files state says in sync meanwhile, and a file the sync
+    /// client hasn't taken over has none (#619). One property read per item; one that can't be
+    /// read is left out. Background thread.
+    fn cloud_pending_items(&self, dir: &Path, items: &[(Arc<str>, bool)]) -> Vec<Arc<str>> {
+        let _ = (dir, items);
+        Vec::new()
+    }
+    /// Tells the shell that the pane `slot` shows `visit.dir`, a folder inside a cloud sync root,
+    /// the way File Explorer announces every folder it opens: some sync clients only fill a folder
+    /// with its online-only items once a shell window shows it (#319, `platform/src/windows/folder_visit.rs`). The
+    /// announcement lasts until the next call for the same pane; `None`: the pane left the folder
+    /// (or closed). Names the folder only, nothing is downloaded. Returns at once (the
+    /// announcement runs on its own thread), so it may be called on the UI thread.
+    fn folder_visit(&self, slot: u64, visit: Option<FolderVisit>) {
+        let _ = (slot, visit);
+    }
+    /// F5 on the folder the pane `slot` announced with [`Self::folder_visit`]: the shell is told
+    /// of the visit again, on the same announcement, so a sync client that fills a folder when a
+    /// shell window navigates to it hears of it again. Nothing when the pane announces nothing.
+    /// Returns at once.
+    fn folder_revisit(&self, slot: u64) {
+        let _ = slot;
+    }
+}
+
+/// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter).
+/// Adds a number when `taken` reports the name exists.
+pub(crate) fn shortcut_path(source: &Path, dest: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    shortcut_path_named(
+        source,
+        dest,
+        |name| rust_i18n::t!("dnd.shortcut_name", name = name).into_owned(),
+        taken,
+    )
+}
+
+/// [`shortcut_path`] with the naming pattern from `label`, so tests do not depend on the locale.
+pub(crate) fn shortcut_path_named(
+    source: &Path,
+    dest: &Path,
+    label: impl Fn(&str) -> String,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let name = source.file_name().map_or_else(
+        || {
+            source
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .replace([':', '\\', '/'], "")
+        },
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let base = label(&name);
+    let mut path = dest.join(format!("{base}.lnk"));
+    let mut n = 2;
+    while taken(&path) {
+        path = dest.join(format!("{base} ({n}).lnk"));
+        n += 1;
+    }
+    path
+}

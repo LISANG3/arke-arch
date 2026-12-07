@@ -1,0 +1,57 @@
+[package]
+name = "arke-remote"
+description = "Remote locations for Arke: SFTP, WebDAV and phones (WPD) behind the Fs trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arke-core.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+rust-i18n.workspace = true
+# SSH/SFTP in pure Rust (Apache-2.0). `ring` instead of the default aws-lc-rs (no C toolchain
+# needed); no `rsa` feature: the rsa crate has an unfixed timing advisory (RUSTSEC-2023-0071)
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+# PROPFIND responses
+roxmltree = "0.21"
+percent-encoding.workspace = true
+jiff.workspace = true
+base64.workspace = true
+flume.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Devices_PortableDevices",
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Credentials",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7.workspace = true
+futures-lite.workspace = true
+
+[features]
+# A local SFTP server for the app's end-to-end tests (`testing`)
+test-support = []
+
+[dev-dependencies]
+arke-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

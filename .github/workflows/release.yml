@@ -1,0 +1,159 @@
+# Pushing a v* tag publishes a release: v0.2.0-rc.1 is an RC, v0.2.0 is stable.
+# The test job and one build job per architecture run side by side with a read-only token; only
+# the publish job can write to the repo, and it only uploads what the build jobs made.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    # Same settings and cache key as ci.yml's test job, so the tests reuse the cache main saved
+    # (rust-cache keys on CARGO_* variables too) instead of compiling everything again.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+      number: ${{ steps.version.outputs.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Restore only: a cache saved under a tag can't be used by any later run.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: false # zizmor: ignore[cache-poisoning] restore only; caches are saved from main only
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest
+      - name: tag matches the version
+        id: version
+        shell: bash
+        run: bash .github/release-tag.sh
+      - name: test
+        run: cargo nextest run --locked --workspace --profile ci
+
+  # The release has arke-<version>.exe (x64) and arke-<version>-arm64.exe, their installers
+  # arke-<version>[-arm64]-setup.exe, each with a .sha256, and THIRD_PARTY_LICENSES.md. Each architecture builds in its own job, at the same time (fat
+  # LTO makes each one long); ARM64 is cross-compiled (the runner image has the MSVC ARM64 build
+  # tools). Tests run on x64 only.
+  build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The dependencies as compiled for the release build, saved from main by
+      # release-cache.yml: only Arke's own crates compile here. Restore only, like the test job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.arch }}
+          workspaces: ". -> target/dist"
+          save-if: false # zizmor: ignore[cache-poisoning] restore only; caches are saved from main only
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about
+      - name: add ARM64 target
+        if: matrix.arch == 'arm64'
+        run: rustup target add aarch64-pc-windows-msvc
+      - name: tag matches the version
+        id: version
+        shell: bash
+        run: bash .github/release-tag.sh
+      # The installers (installer/arke.iss) need Inno Setup 6.7.4 or later (#406).
+      - name: install Inno Setup
+        uses: ./.github/actions/install-inno-setup # zizmor: ignore[self-repository] actionlint does not accept $/ yet; the checkout above is this commit
+      - name: build
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.version.outputs.channel }}
+          NUMBER: ${{ steps.version.outputs.number }}
+          ARCH: ${{ matrix.arch }}
+          ARKE_REQUIRE_SETUP: "1"
+        run: |
+          args=("$CHANNEL" --arch "$ARCH")
+          if [ -n "$NUMBER" ]; then args+=(--number "$NUMBER"); fi
+          cargo xtask build "${args[@]}"
+          ls -l dist
+      # The shipped exe's size budget (perf.yml gates a thin-LTO build of pull requests against its
+      # own). A warning, not a failure: a tag's release shouldn't stop on this.
+      - name: exe size budget
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          budget=$(grep -E '^[0-9]+$' .github/perf/exe-size-budget | head -n 1)
+          for exe in dist/arke-*.exe; do
+            case "$exe" in *-setup.exe) continue ;; esac
+            size=$(stat -c %s "$exe")
+            echo "$exe: $size bytes, budget $budget"
+            if [ "$size" -gt "$budget" ]; then
+              echo "::warning title=Exe size::$exe is $size bytes, $((size - budget)) over the budget in .github/perf/exe-size-budget"
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      # xtask, built here to check the tag and package: the publish job runs it instead of
+      # compiling it again.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.arch == 'x64'
+        with:
+          name: xtask
+          path: target/debug/xtask.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [test, build]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      # Build provenance: lets anyone check with `gh attestation verify` that an exe came from
+      # this workflow and commit.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Both builds into one dist/; the notes and THIRD_PARTY_LICENSES.md are the same in each.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xtask
+          path: xtask-bin
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.exe
+      # Signs every file Arke downloads (update_sig.rs checks them): only this job sees the key.
+      - name: publish
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          CHANNEL: ${{ needs.test.outputs.channel }}
+          NUMBER: ${{ needs.test.outputs.number }}
+        run: |
+          args=("$CHANNEL")
+          if [ -n "$NUMBER" ]; then args+=(--number "$NUMBER"); fi
+          xtask-bin/xtask.exe publish "${args[@]}" --prebuilt

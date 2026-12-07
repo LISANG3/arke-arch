@@ -1,0 +1,647 @@
+//! Arke: a file explorer for Windows that never hangs.
+//!
+//! Usage:
+//!   arke [path]
+//!   arke --new-window [path]    a window of its own even when Settings › "Single window" is on
+//!   arke <path> --bench startup|scroll|scroll-grid [--bench-out file]
+//!   arke --bench index [--bench-out file]   build the search index headless, report time and
+//!                                           memory (see `bench_index.rs`)
+//!   arke [folder] --bench list [--bench-out file]   list and sort 100,000 items headless
+//!                                           (see `bench_list.rs`)
+//!   arke --no-resident [path]   don't use or become the resident process
+//!   arke --quit                 quit the resident process
+//!   arke --api <json>           an integration API request; prints the JSON reply (see `api.rs`
+//!                               and `docs/integration.md`)
+//!   arke --home                 what Win+E runs while "Open folders in Arke" is on: opens a window
+//!                               like starting Arke (Settings › "New windows open to")
+//!   arke --search <text>        a new window searching the whole computer for <text>
+//!   arke --restore-explorer     undo the folder handler registration and turn the setting off
+//!   arke --uninstall [--keep-settings] [--quiet] [--dry-run]
+//!                               remove Arke from this PC (see `uninstall.rs`)
+//!   arke --shell-host           (internal) hidden context menu process, see `shell_host.rs`
+//!   arke --thumb-host           (internal) hidden video thumbnail process, see `thumb_host.rs`
+//!   arke --video-host           (internal) hidden process playing Quick Look's videos, see `video_host.rs`
+//!   arke --pick-file            (internal) one file dialog for Settings, see `platform/src/windows/picker.rs`
+//!   arke -Embedding             (internal) COM starts Arke for the folder verbs, see
+//!                               `platform/windows/folder_com.rs`
+//!   arke --com-check            (internal) whether COM reaches that class
+//!   arke --register-elevated "<exe>" / --unregister-elevated "<exe>"
+//!                               (internal, run as administrator) that class for programs running
+//!                               as administrator, see `platform/windows/machine_class.rs`
+//!
+//! By default the first Arke stays in the background after its last window closes, so later
+//! launches only open a window without reinitializing the GPU. See `instance.rs`.
+
+// Tests may unwrap and panic.
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        clippy::panic,
+        reason = "a failing test should stop right there"
+    )
+)]
+
+// First, so the `tn!` macro is visible in every module below.
+#[macro_use]
+mod plural;
+
+// The design system and widgets live in arke-ui; they keep their paths here (`crate::theme`).
+use arke_ui::{
+    a11y, components, keynav, motion, popup, reorder, scrollbar, slider, splitter, text_input,
+    theme,
+};
+
+mod api;
+mod api_host;
+mod app_windows;
+mod archive_password;
+mod assets;
+mod bench;
+mod bench_index;
+mod bench_list;
+mod brand;
+mod build_info;
+mod caption;
+mod child_hosts;
+mod cli;
+mod cloud_places;
+mod commands;
+mod crashlog;
+mod explorer;
+mod external;
+#[cfg(target_os = "linux")]
+mod file_chooser;
+mod folder_views;
+mod follow_settings;
+mod frame_probe;
+mod global_hotkey;
+mod global_search;
+mod home;
+mod instance;
+#[cfg(windows)]
+mod legacy_tools;
+mod localized;
+mod media;
+mod media_budget;
+mod menu_order;
+mod menu_pin_looks;
+mod net_dialog;
+mod onboarding;
+mod op_center;
+mod op_queue;
+mod open_request;
+mod page_filter;
+mod palette;
+// Where Arke keeps its files; part of the platform layer (`platform/src/paths.rs`)
+use platform::paths;
+mod place_names;
+mod platform;
+mod prefs;
+mod press_guard;
+mod properties;
+mod quick_access;
+mod recycle_bin;
+mod redraw;
+mod remote_shell;
+mod resident;
+mod resident_service;
+mod saved_workspaces;
+mod search_history;
+mod session;
+mod settings;
+mod shelf;
+mod shell;
+#[cfg(windows)]
+mod shell_host;
+mod spring;
+#[cfg(windows)]
+mod thumb_host;
+mod touch_hold;
+mod tray;
+#[cfg(windows)]
+mod uninstall;
+mod update;
+mod update_quiet;
+mod update_route;
+mod update_sig;
+mod video_host;
+mod whats_new;
+mod window_place;
+mod workspace;
+
+#[cfg(test)]
+mod tests;
+
+// UI string tables (locales/*.yml, embedded at compile time); falls back to English
+rust_i18n::i18n!("locales", fallback = "en");
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arke_core::RealFs;
+use gpui::{App, QuitMode};
+use gpui_platform::application;
+
+use crate::api_host::{run_api_cli, start_api};
+use crate::app_windows::open_explorer;
+use crate::assets::Assets;
+use crate::bench::Bench;
+use crate::child_hosts::{prewarm_shell_host, run_shell_host, run_thumb_host, run_video_host};
+use crate::cli::{Args, BenchArg, edit_label, parse_args, text_args};
+use crate::explorer::Services;
+#[cfg(windows)]
+use crate::follow_settings::{follow_jump_list, follow_win_e_hook};
+use crate::follow_settings::{
+    follow_autostart_setting, follow_drive_removals, follow_language_setting, follow_pin_identity,
+    follow_start_menu_setting, follow_takeover_setting, follow_update_route, start_type_names,
+};
+use crate::instance::{OpenRequest, Page, Request};
+use crate::open_request::{
+    bring_forward_to_search, open_target, search_computer, shell_window, unix_ms_now,
+};
+use crate::platform::SystemShell;
+use crate::resident_service::{
+    HandOff, hand_off, quit_with_last_window_unless_resident, start_resident_service,
+};
+use crate::tray::install_tray;
+use crate::window_place::use_mica;
+use arke_core::takeover::Target;
+
+/// Single binary: `arke.exe --indexd <command>` is the background service (arke-indexd) and opens
+/// no window.
+#[cfg(windows)]
+const INDEXD_ARG: &str = "--indexd";
+
+/// Runs Arke with this process's command line: what `arke.exe` does (its `main` only calls
+/// this). Returns the process's exit code.
+pub fn run() -> std::process::ExitCode {
+    text_input::set_edit_labels(edit_label);
+    let args = text_args();
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some(INDEXD_ARG) {
+        return arke_indexd::cli::run(args[2..].to_vec(), Some(INDEXD_ARG));
+    }
+    // Before app_main: no log file (it would hold %LOCALAPPDATA%\Arke open), residency or window.
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some(uninstall::ARG) {
+        rust_i18n::set_locale(&platform::sys::ui_locale());
+        return uninstall::run_cli(&args[2..]);
+    }
+    // `arke.exe --api <json>`: asks the running Arke, prints its reply and exits (`api.rs`).
+    // `--api -` reads the request from stdin: Windows PowerShell 5.1 drops the quotes inside an
+    // argument it passes to a program, so piping the JSON is the way that works everywhere.
+    if args.get(1).map(String::as_str) == Some(api::ARG) {
+        let json = match args.get(2).map(String::as_str) {
+            Some("-") => {
+                let mut bytes = Vec::new();
+                if let Err(err) = std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes) {
+                    log::warn!("reading the API request from stdin failed: {err}");
+                }
+                api::stdin_text(&bytes)
+            }
+            other => {
+                let raw = platform::sys::raw_command_line();
+                api::command_line_request(other.unwrap_or_default(), &raw)
+            }
+        };
+        return run_api_cli(json.trim());
+    }
+    // The platform's own one-shot helpers (on Windows a Browse button's file dialog, and whether
+    // the shell reaches Arke's folder-open COM class).
+    if let Some(code) = platform::sys::run_helper(&args) {
+        return code;
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some(arke_platform::linux::portal_chooser::CHOOSER_ARG) {
+        return file_chooser::run();
+    }
+    let mut args = parse_args();
+    // As the folder handler the shell hands over every folder, virtual ones included: what Arke
+    // can't show goes to Explorer right away, before anything is initialized.
+    if let Some(target) = args.path.as_deref().and_then(Path::to_str) {
+        match arke_core::takeover::route_argument(target) {
+            arke_core::takeover::Route::Explorer(target) => {
+                platform::sys::open_in_explorer(&target);
+                return std::process::ExitCode::SUCCESS;
+            }
+            // Home, This PC and Quick access are where File Explorer starts from Start or the
+            // taskbar: File Explorer started on purpose stays File Explorer unless Win+E is meant to
+            // open Arke too.
+            arke_core::takeover::Route::Arke(Target::Home) if !settings::home_opens_arke() => {
+                platform::sys::open_in_explorer(target);
+                return std::process::ExitCode::SUCCESS;
+            }
+            // Win+E, Start or the taskbar meant "open the file explorer": start like Arke itself
+            // does, where Settings › "New windows open to" says (last tabs included) (#73).
+            arke_core::takeover::Route::Arke(Target::Home) => {
+                args.path = None;
+            }
+            arke_core::takeover::Route::Arke(Target::RecycleBin) => {
+                args.path = None;
+                args.page = Some(Page::RecycleBin);
+            }
+            arke_core::takeover::Route::Arke(Target::Folder(path)) => {
+                #[cfg(not(windows))]
+                {
+                    args.path = Some(path);
+                }
+                #[cfg(windows)]
+                {
+                    let _ = path;
+                }
+            }
+        }
+    }
+    // Nothing else starts: no log file, tray, window or resident process.
+    if args.restore_explorer {
+        return if platform::takeover::restore_cli() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
+    // Before anything in app_main: no log file, residency handoff, tray or window.
+    if args.bench == Some(BenchArg::Index) {
+        return bench_index::run(args.bench_out.as_deref());
+    }
+    if args.bench == Some(BenchArg::List) {
+        return bench_list::run(args.path.as_deref(), args.bench_out.as_deref());
+    }
+    app_main(args);
+    std::process::ExitCode::SUCCESS
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Startup order (args, handoff to the resident process, window, settings-driven pieces) reads best top to bottom in one place"
+)]
+fn app_main(mut args: Args) {
+    if run_shell_host() || run_thumb_host() || run_video_host() {
+        return;
+    }
+    // Launched by the old version (auto-update): wait for it to exit before taking over residency.
+    update::wait_for_previous(&text_args());
+    let started_at = Instant::now();
+    // A launch in the background opens no window; any it opens later is no cold start.
+    if !args.background {
+        explorer::mark_process_start(started_at);
+    }
+    let launched_unix_ms = unix_ms_now();
+    crashlog::init();
+    // Before any window or the jump list: they go by Arke's AppUserModelID, and a window pinned to
+    // the taskbar starts a plain Arke, not this process's command line (#589).
+    platform::sys::take_taskbar_identity();
+    platform::sys::refresh_ui_settings();
+    rust_i18n::set_locale(&platform::sys::ui_locale());
+    theme::set_mica_available(use_mica());
+    // From here any filesystem call on this thread trips a debug assertion.
+    arke_core::fs::mark_ui_thread();
+
+    // Relative paths resolve against the launching process's cwd, so make them absolute before
+    // handing off. std::path::absolute is string handling only (GetFullPathNameW) and never touches
+    // the filesystem.
+    if let Some(path) = &args.path
+        && let Ok(abs) = std::path::absolute(path)
+    {
+        args.path = Some(abs);
+    }
+
+    // `arke --quit` (the installer before it replaces the exe): returns once the resident Arke is
+    // gone, so its files are free.
+    if args.quit {
+        // Only this copy: the installer and uninstaller of one copy must not close another.
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        match instance::quit_resident_of(&exe, Duration::from_secs(10)) {
+            instance::Quit::Gone => log::info!("--quit: resident Arke gone"),
+            instance::Quit::StillRunning => log::info!("--quit: resident Arke still running"),
+            instance::Quit::OtherCopy(other) => log::info!(
+                "--quit: the resident Arke is another copy ({}), left running",
+                other.display()
+            ),
+        }
+        return;
+    }
+    // Started by Inno Setup with Windows' RedirectionGuard on (#406): start again through the
+    // desktop shell without it, and exit. Here, after the one-shot commands the installer waits for
+    // (`--quit` above, `--uninstall` in main), with the log open for why, and before this copy
+    // opens a window or takes over residency, which the new copy does instead. Not when COM started
+    // this copy (`-Embedding`): COM waits for this process to register its class, so a copy
+    // started elsewhere would leave the caller waiting.
+    if !args.embedding && platform::sys::restart_unguarded(settings::redirection_guard_by_policy) {
+        crashlog::flush(Duration::from_millis(200));
+        return;
+    }
+    // Started as administrator while the shell isn't (a program running elevated opened a folder,
+    // #451): hand over to the resident Arke as usual, but never become it. With none running, start
+    // again as the user through the desktop shell before anything else
+    // (`platform/src/windows/elevation.rs`). Not when COM started this copy, for the same reason as
+    // above (and COM doesn't start it elevated: its class is per user).
+    let admin = if args.embedding {
+        platform::sys::ElevationPlan::Normal
+    } else {
+        platform::sys::elevation_plan()
+    };
+    let elevated = admin != platform::sys::ElevationPlan::Normal;
+    let relaunch_tried = elevated && !instance::resident_exists();
+    if relaunch_tried && platform::sys::start_unelevated(admin) {
+        crashlog::flush(Duration::from_millis(200));
+        return;
+    }
+    let linger = shell_window(&args);
+    let listener = if args.background || args.embedding {
+        // Background launch: if a resident process exists we're not needed; otherwise become
+        // resident without a window. Started by COM, the folders come through the class.
+        // Elevated, there is nothing to do (see above).
+        match instance::listen() {
+            Some(_) if elevated => return,
+            Some(listener) => Some(listener),
+            None if args.embedding => {
+                platform::takeover::forward_until_idle();
+                return;
+            }
+            None => return,
+        }
+    } else if args.resident || args.quit {
+        let request = if args.quit {
+            Request::Quit
+        } else if let Some(text) = &args.search {
+            Request::Search(text.clone())
+        } else {
+            Request::Open(OpenRequest {
+                path: args.path.clone(),
+                bench: args.window_bench(),
+                bench_out: args.bench_out.clone(),
+                launched_unix_ms,
+                page: args.page,
+                new_window: args.new_window,
+            })
+        };
+        match hand_off(&request) {
+            HandOff::Done => {
+                // A "Show in folder" caller may still be selecting: stay until the stand-in
+                // shell window is done.
+                if let Some(linger) = linger {
+                    linger.wait();
+                }
+                return;
+            }
+            // The resident Arke went away or doesn't answer: the copy started as the user deals
+            // with it; failing that, a window here without residency.
+            outcome if elevated => {
+                // Closes the pipe first, so the new copy can become the resident Arke.
+                drop(outcome);
+                if !relaunch_tried && platform::sys::start_unelevated(admin) {
+                    crashlog::flush(Duration::from_millis(200));
+                    return;
+                }
+                None
+            }
+            HandOff::BecomeResident(listener) => Some(listener),
+            HandOff::Standalone => None,
+        }
+    } else {
+        None
+    };
+    if args.quit {
+        log::info!("no resident Arke running");
+        return;
+    }
+
+    let background = args.background || args.embedding;
+    let bench = args
+        .window_bench()
+        .map(|mode| Bench::new(mode, args.bench_out));
+    let start_path = args.path;
+    let start_page = args.page;
+    let start_search = args.search;
+    let resident = listener.is_some();
+    // The folder verbs may call the resident Arke over COM (#340).
+    if resident && bench.is_none() && platform::takeover::registration_allowed() {
+        let _ = platform::takeover::serve();
+    }
+    log::info!(
+        "{}",
+        if resident {
+            "resident mode"
+        } else {
+            "standalone mode"
+        }
+    );
+
+    let app = application().with_assets(Assets);
+    // gpui on Windows quits when the last window closes; resident mode decides when to quit itself.
+    let app = if resident {
+        app.with_quit_mode(QuitMode::Explicit)
+    } else {
+        app
+    };
+    app.run(move |cx: &mut App| {
+        if background {
+            cx.observe_new(|_: &mut workspace::Workspace, _, cx| {
+                start_type_names(cx);
+            })
+            .detach();
+        } else {
+            start_type_names(cx);
+        }
+        platform::sys::sync_ui_settings(cx);
+        frame_probe::init();
+        // Settings load in the background; benchmarks neither read nor write, so test folders don't
+        // land in Recent.
+        let store = settings::SettingsStore::init(
+            if bench.is_some() {
+                None
+            } else {
+                settings::default_path()
+            },
+            cx,
+        );
+        // Keys, with the shortcuts changed in Settings
+        commands::init(&store, cx);
+        // Per-folder views, next to the settings file; benchmarks keep them in memory only
+        folder_views::FolderViewStore::init(
+            if bench.is_some() {
+                None
+            } else {
+                folder_views::default_path()
+            },
+            cx,
+        );
+        // What the user opens, for ranking "This PC" results; benchmarks keep it in memory only
+        search_history::SearchHistory::init(
+            if bench.is_some() {
+                None
+            } else {
+                search_history::default_path()
+            },
+            cx,
+        );
+        // Saved workspaces, next to the settings file too
+        saved_workspaces::WorkspaceStore::init(
+            if bench.is_some() {
+                None
+            } else {
+                saved_workspaces::default_path()
+            },
+            cx,
+        );
+        // The shelf, next to the settings file; benchmarks keep it in memory only
+        shelf::ShelfStore::init(
+            if bench.is_some() {
+                None
+            } else {
+                shelf::default_path()
+            },
+            cx,
+        );
+        follow_language_setting(&store, cx);
+        follow_update_route(&store, cx);
+        let remotes = remote_shell::start(&store, cx);
+        let services = Services {
+            fs: Arc::new(arke_remote::RoutingFs::new(
+                Arc::new(RealFs),
+                Arc::clone(&remotes),
+            )),
+            shell: Arc::new(remote_shell::RemoteShell::new(
+                Arc::new(SystemShell),
+                Arc::clone(&remotes),
+            )),
+            remotes,
+        };
+        // The integration API (`api.rs`): `WM_COPYDATA` to any window, and the resident pipe.
+        let api_queue = start_api(cx, &services);
+        if bench.is_none() {
+            follow_drive_removals(cx, Arc::clone(&services.remotes));
+        }
+        if resident && bench.is_none() {
+            install_tray(cx, &services, &store);
+            follow_autostart_setting(&store, &services, cx);
+            follow_takeover_setting(&store, &services, cx);
+            #[cfg(windows)]
+            follow_win_e_hook(&store, &services, cx);
+        }
+        // The key that brings Arke forward from any program (#293); none is set by default.
+        if bench.is_none() {
+            let services = services.clone();
+            global_hotkey::follow(
+                &store,
+                std::rc::Rc::new(global_hotkey::SystemBackend),
+                move |cx| bring_forward_to_search(cx, &services),
+                cx,
+            );
+        }
+        // The shell registration follows the setting in every process that is running, resident
+        // or not; only the resident Arke decides whether the folder verbs call it.
+        if bench.is_none() {
+            platform::takeover::follow_registration(&store, resident, cx);
+        }
+        if bench.is_none() {
+            #[cfg(windows)]
+            follow_jump_list(&store, cx);
+            follow_start_menu_setting(&store, &services, cx);
+            follow_pin_identity(&store, &services, cx);
+        }
+        // Global search: index only when enabled; not during benchmarks.
+        if bench.is_none() {
+            global_search::GlobalSearch::init(
+                Arc::clone(&services.fs),
+                Arc::clone(&services.shell),
+                global_search::Roots::LocalDrives,
+                global_search::default_cache_path(),
+                cx,
+            );
+        }
+        // Auto-update: delete the old binary left from last time; check a bit after startup so it
+        // doesn't compete, then every hour while Arke keeps running (it can stay in the
+        // notification area for days). `auto_check` skips a tick that comes too soon after a check.
+        // A download that is waiting (from before Windows restarted) waits again; with
+        // automatic updates on it goes in when Arke quits (`update_quiet.rs`).
+        if bench.is_none() {
+            let (pending_tx, pending_rx) = flume::bounded(1);
+            explorer::spawn_thread("update-cleanup", move || {
+                let _ = pending_tx.send(update::clean_up_old());
+            });
+            update_quiet::mark_resident(resident, background);
+            cx.on_app_quit(|cx| {
+                update_quiet::on_quit(cx);
+                platform::sys::before_quit();
+                // The process ends right after: the last lines (why it quit) go in the file first.
+                crashlog::flush(Duration::from_millis(200));
+                async {}
+            })
+            .detach();
+            if !resident {
+                // gpui quits by itself when the last window closes here.
+                cx.on_window_closed(|cx, _| {
+                    if cx.windows().is_empty() {
+                        update_quiet::note_quit(update_quiet::QuitReason::User);
+                    }
+                })
+                .detach();
+            }
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                if let Ok(Some(file)) = pending_rx.recv_async().await {
+                    cx.update(|cx| update_quiet::restore(file, cx));
+                }
+                loop {
+                    cx.update(update::auto_check);
+                    cx.background_executor()
+                        .timer(Duration::from_secs(3600))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        let benchmarking = bench.is_some();
+        let first_window_opened = if background {
+            true
+        } else if let Some(page) = start_page {
+            open_target(cx, &services, page.target(), &[], None)
+        } else {
+            open_explorer(cx, &services, start_path, bench, started_at)
+        };
+        if !first_window_opened && !resident {
+            cx.quit();
+            return;
+        }
+        if let Some(text) = start_search.filter(|_| first_window_opened) {
+            search_computer(cx, text);
+        }
+        if let Some(listener) = listener {
+            start_resident_service(cx, listener, services, api_queue);
+            quit_with_last_window_unless_resident(cx);
+            resident::watch(cx);
+            if background {
+                resident::enter(cx);
+            }
+        }
+        if !benchmarking {
+            prewarm_shell_host();
+            // What the system drive's Recycle Bin holds, for the first delete (#379).
+            platform::sys::warm_up_recycle_bin();
+            // How pinned Windows commands looked, for the first menu (#278).
+            let pinned = settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .menu_pinned
+                .clone();
+            if !pinned.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("menu-icons-load".into())
+                    .spawn(move || menu_pin_looks::load(&pinned));
+            }
+        }
+        if !background {
+            cx.activate(true);
+        }
+    });
+}

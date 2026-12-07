@@ -1,0 +1,2544 @@
+//! GPUI integration tests driving the whole Explorer view with FakeFs / FakeShell.
+//!
+//! The test thread is the UI thread (`mark_ui_thread` is called) and FakeFs panics when called
+//! from it, so any UI-thread I/O fails the test.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use arke_core::failure::FailReason;
+use arke_core::fake::FakeFs;
+use arke_core::path::NameError;
+use arke_core::{Entry, EntryKind, NavKind, SortColumn, SortSpec};
+use gpui::{App, Entity, TestAppContext, VisualTestContext};
+use parking_lot::Mutex;
+use rust_i18n::t;
+
+use crate::explorer::MenuCommand;
+use crate::explorer::{
+    DeleteFiles, Explorer, ExplorerEvent, FocusFilter, FocusPathBar, FocusSearch, OpenInNewTab,
+    Services, StartClock,
+};
+use crate::media::{MediaKey, MediaKind};
+use crate::shell::WindowRef;
+use crate::shell::{
+    ClipboardFiles, FileOp, KnownFolder, OpOutcome, Place, PlaceKind, Shell, ShellError,
+};
+use crate::workspace::{CloseTab, NewTab, Workspace};
+
+mod a11y_tree;
+mod archive_password;
+mod blank_disc;
+mod check_over_thumbnail;
+mod click_parity;
+mod column_view;
+mod compress;
+mod confirm_keys;
+mod conflicts;
+mod dialog_keys;
+mod dividers;
+mod drag_threshold;
+mod elevate;
+mod external_programs;
+mod extract_queue;
+mod favorites;
+mod focus_back_by_size;
+mod folder_merge;
+mod folder_views;
+mod follow_rename;
+mod idle;
+mod integration_api;
+mod keyboard_reach;
+mod lazy_submenus;
+mod list_inset;
+#[cfg(windows)]
+mod live_preview_save;
+#[cfg(windows)]
+mod live_recycle;
+mod menu_customize;
+mod menu_parts;
+mod motion;
+mod open_many;
+mod ops_panel;
+mod page_filter;
+mod place_names;
+mod popup_menus;
+mod preview_info;
+mod preview_media;
+mod preview_resave;
+mod preview_shelf;
+mod preview_text;
+mod properties_card;
+mod properties_lost;
+mod properties_window;
+mod quick_look;
+mod quick_look_video;
+mod quiet_toasts;
+mod quiet_update;
+mod remote;
+mod scale;
+mod screen;
+mod search_columns;
+mod search_select;
+mod settings_search;
+mod side_menus;
+mod sidebar_keys;
+mod sidebar_sections;
+mod sidebar_tree;
+mod similar_results;
+mod small_behaviors;
+mod sort_options;
+mod status_chip;
+mod stuck_drag;
+mod tab_drag;
+mod tab_strip;
+mod tabs;
+mod tests_columns;
+mod tests_commands;
+mod tests_home_favorites;
+mod tests_home_keys;
+mod tests_onboarding;
+mod tests_quick_access;
+mod text_input_menu;
+mod toast_layout;
+mod too_big_for_bin;
+mod top_bar;
+mod touch;
+mod views;
+#[cfg(windows)]
+mod virtual_drop;
+mod whats_new;
+mod windows;
+
+// The tests that were in this file, by topic; the helpers above them stay here.
+mod context_menu;
+mod drag_drop;
+mod file_ops;
+mod folder_sizes;
+mod listing;
+mod network;
+mod path_bar;
+mod preview_pane;
+mod recycle_bin;
+mod redraw;
+mod rename;
+mod rename_then_open;
+mod search;
+mod settings_page;
+mod sidebar_home;
+mod source_checks;
+mod startup;
+mod tabs_and_panes;
+mod thumbnails;
+
+type OpHook = Box<dyn Fn(&FileOp) + Send + Sync>;
+/// A PDF page render request: path, page, box.
+type PdfRenderCall = (PathBuf, u32, (u32, u32));
+
+/// A data object for the fake clipboard to hand out.
+struct FakeClipboardData(crate::platform::DropData);
+
+// SAFETY: only ever holds the in-process fake source of
+// `platform/src/windows/virtual_drop/tests.rs`, which keeps
+// no thread state of its own and is reference-counted atomically, like any COM object.
+unsafe impl Send for FakeClipboardData {}
+// SAFETY: as above.
+unsafe impl Sync for FakeClipboardData {}
+
+/// What a folder visit reports when the shell selects items in it.
+type SelectCallback = Box<dyn Fn(Vec<Arc<str>>) + Send>;
+
+/// A video host with no decoding, for Quick Look's player: each video opens as a 64 × 36 clip of
+/// a minute with sound (`broken*` and `nocodec*` fail to open; `nocodec*` still has a thumbnail,
+/// `broken*` none; `noplayer*` can't be played here at all; `slow*` opens but its first frame never
+/// comes), plays
+/// and pauses when told, and seeks where it is told. It hands out no texture handles, so nothing
+/// real is ever drawn or closed. Every command it gets is kept, with its session; a test can send
+/// a session reports of its own ([`FakeVideoHost::report`]) and see whether Quick Look gave up on
+/// it ([`FakeVideoHost::abandoned`]).
+#[derive(Default)]
+struct FakeVideoHost {
+    commands: Arc<Mutex<Vec<(u64, crate::video_host::Command)>>>,
+    sessions: std::sync::atomic::AtomicU64,
+    /// Each session's report channel and its abandoned flag.
+    open: Mutex<Vec<FakeVideoSession>>,
+}
+
+/// A session of [`FakeVideoHost`]: its id, where its reports go, and its abandoned flag.
+type FakeVideoSession = (
+    u64,
+    flume::Sender<crate::video_host::Report>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl FakeVideoHost {
+    fn open(&self, path: &Path) -> Option<crate::video_host::VideoSession> {
+        use crate::video_host::{Command, PlayState, Report, VideoSession};
+        let name = path
+            .file_name()
+            .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+        if name.starts_with("noplayer") {
+            return None;
+        }
+        let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let (commands, from_session) = flume::unbounded::<Command>();
+        let (to_session, reports) = flume::unbounded();
+        let log = Arc::clone(&self.commands);
+        let injected = to_session.clone();
+        std::thread::spawn(move || {
+            let send = |report| {
+                let _ = to_session.send(report);
+            };
+            if name.starts_with("broken") || name.starts_with("nocodec") {
+                send(Report::Error {
+                    session: id,
+                    text: "no codec (test)".into(),
+                });
+            } else {
+                send(Report::Opened {
+                    session: id,
+                    width: 64,
+                    height: 36,
+                    duration: Some(60.),
+                    has_audio: true,
+                    handles: Vec::new(),
+                    adapter: 0,
+                });
+                if !name.starts_with("slow") {
+                    send(Report::Frame {
+                        session: id,
+                        index: 0,
+                        position: 0.,
+                    });
+                }
+            }
+            // Each command is answered before it is kept, so a test that sees it kept knows its
+            // answer is on the way.
+            for command in &from_session {
+                match &command {
+                    Command::Play => send(Report::State {
+                        session: id,
+                        state: PlayState::Playing,
+                    }),
+                    Command::Pause => send(Report::State {
+                        session: id,
+                        state: PlayState::Paused,
+                    }),
+                    Command::Seek { seconds } => send(Report::Frame {
+                        session: id,
+                        index: 1,
+                        position: *seconds,
+                    }),
+                    Command::Close => send(Report::Closed { session: id }),
+                    _ => {}
+                }
+                let closed = command == Command::Close;
+                log.lock().push((id, command));
+                if closed {
+                    break;
+                }
+            }
+        });
+        let session = VideoSession::new(id, commands, reports, |_| {});
+        self.open
+            .lock()
+            .push((id, injected, session.abandoned_flag()));
+        Some(session)
+    }
+
+    /// Sends session `id` a report, as its host would.
+    fn report(&self, id: u64, report: crate::video_host::Report) {
+        if let Some((_, sender, _)) = self.open.lock().iter().find(|(s, _, _)| *s == id) {
+            let _ = sender.send(report);
+        }
+    }
+
+    /// Whether Quick Look gave up on session `id` (its host would be ended, not kept).
+    fn abandoned(&self, id: u64) -> bool {
+        self.open
+            .lock()
+            .iter()
+            .any(|(s, _, flag)| *s == id && flag.load(Ordering::Relaxed))
+    }
+
+    /// The commands the host got so far, with their sessions.
+    fn commands(&self) -> Vec<(u64, crate::video_host::Command)> {
+        self.commands.lock().clone()
+    }
+}
+
+#[derive(Default)]
+struct FakeShell {
+    /// What Windows' Quick Access has pinned (`None`: unreadable).
+    quick_access: Mutex<Option<Vec<PathBuf>>>,
+    opened: Mutex<Vec<PathBuf>>,
+    /// The view order each `opened` file was opened in.
+    opened_sorts: Mutex<Vec<Option<SortSpec>>>,
+    /// The files of each `open_many` call (they are in `opened` too).
+    opened_batches: Mutex<Vec<Vec<PathBuf>>>,
+    ops: Mutex<Vec<FileOp>>,
+    clipboard: Mutex<Option<(ClipboardFiles, u32)>>,
+    /// Remote items Arke put on the clipboard as virtual files, and the sequence number then.
+    remote_clipboard: Mutex<Option<(Arc<crate::remote_shell::RemoteItems>, u32)>>,
+    /// Virtual files on the clipboard (a Remote Desktop copy), read when there are no files.
+    virtual_clipboard: Mutex<Option<FakeClipboardData>>,
+    seq: AtomicU32,
+    /// Simulates an operation's effect on the file system (e.g. a new folder appears in FakeFs).
+    on_op: Mutex<Option<OpHook>>,
+    /// Copies and moves count each item they were given as done, as Windows' engine does.
+    counts_done: std::sync::atomic::AtomicBool,
+    icons: Mutex<Vec<PathBuf>>,
+    /// Extensions asked for their registered type icon. Only `dwg` has one (a CAD program's).
+    type_icons: Mutex<Vec<String>>,
+    /// The sizes those type icons were asked at, in the same order.
+    type_icon_sizes: Mutex<Vec<u32>>,
+    /// Videos asked for a thumbnail; ones named `broken*` have none.
+    video_thumbs: Mutex<Vec<PathBuf>>,
+    /// Files asked for their details; ones named `silent*` have none.
+    detail_reads: Mutex<Vec<PathBuf>>,
+    /// Videos played in Quick Look (`Shell::open_video`), by the fake host below.
+    videos: FakeVideoHost,
+    /// Icon files asked for an icon (file, index, size); only `.ico` files have one.
+    resource_icons: Mutex<Vec<(PathBuf, i32, u32)>>,
+    system_menus: Mutex<Vec<Vec<PathBuf>>>,
+    shell_invoked: Mutex<Vec<(u64, u32)>>,
+    shell_released: Mutex<Vec<u64>>,
+    /// Folders whose background "Show more options" menu was read.
+    background_menus: Mutex<Vec<Vec<PathBuf>>>,
+    /// Each menu read gets a new session, starting at 7.
+    shell_sessions: std::sync::atomic::AtomicU64,
+    /// While set, reading the whole Windows menu waits for a message on it (a slow menu).
+    menu_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// Whether each whole Windows menu read asked for Shift's extra commands.
+    menu_extended: Mutex<Vec<bool>>,
+    /// Packaged apps' commands: class id and the item types their manifest names.
+    packaged_types: Mutex<Vec<(String, Vec<String>)>>,
+    /// Items added at the end of the whole Windows menu.
+    extra_menu: Mutex<Vec<crate::shell::ShellMenuEntry>>,
+    /// While set, reading one source's menu waits for a message on it (a slow source).
+    part_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// Submenus the whole menu says are still filling ([`crate::shell::ShellMenu::filling`]).
+    pub(crate) filling_menu: Mutex<Vec<(u32, String)>>,
+    /// Context menu extensions and their menus, read on their own (sessions from 100).
+    extensions: Mutex<Vec<(crate::shell::MenuHandler, Vec<crate::shell::ShellMenuEntry>)>>,
+    /// Names of the extensions read on their own.
+    extensions_read: Mutex<Vec<String>>,
+    /// Names of extensions whose menu comes back only partly read (#278).
+    partial_extensions: Mutex<Vec<String>>,
+    /// Whether the whole Windows menu comes back only partly read.
+    partial_menu: std::sync::atomic::AtomicBool,
+    /// Submenus added to the end of the whole Windows menu empty, filled only when opened
+    /// (lazy index is the position here): label and what filling it gives.
+    lazy_submenus: Mutex<Vec<(String, Vec<crate::shell::ShellMenuEntry>)>>,
+    /// Lazy submenus filled (session, index).
+    submenus_filled: Mutex<Vec<(u64, u32)>>,
+    /// While set, filling a lazy submenu waits for a message on it.
+    fill_gate: Mutex<Option<flume::Receiver<()>>>,
+    clipboard_text: Mutex<Option<String>>,
+    revealed: Mutex<Vec<(PathBuf, bool)>>,
+    /// Undos that ran.
+    undone: Mutex<Vec<crate::shell::Undo>>,
+    /// Fake recycle bin, plus names that were permanently deleted.
+    recycled: Mutex<Vec<crate::shell::RecycledItem>>,
+    /// The fake bin is listed this many items at a time (0: all at once).
+    recycle_chunk: std::sync::atomic::AtomicUsize,
+    /// While set, listing the bin waits for a message on it before each batch after the first (a
+    /// slow bin: big folders, a busy disk).
+    recycle_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// Listing the bin fails with this after the items (an unreadable bin).
+    recycle_error: Mutex<Option<String>>,
+    /// Bin listings started.
+    recycle_listings: std::sync::atomic::AtomicUsize,
+    purged: Mutex<Vec<String>>,
+    /// While set, permanently deleting each Recycle Bin item waits for a message on it.
+    purge_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// Files handed to Windows drag and drop (dragged into other apps).
+    dragged_out: Mutex<Vec<Vec<PathBuf>>>,
+    /// Programs started with files dropped on them (program, files).
+    programs_run: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
+    /// Drag-and-drop handlers of every folder and their menus (sessions from 200).
+    drop_handlers: Mutex<Vec<(crate::shell::MenuHandler, Vec<crate::shell::ShellMenuEntry>)>>,
+    /// Drag-and-drop handlers' menus read (dropped paths, folder).
+    drop_menus_read: Mutex<Vec<(Vec<PathBuf>, PathBuf)>>,
+    /// What each of those drags offered the program it ended in.
+    dragged_out_offers: Mutex<Vec<crate::shell::DragOffers>>,
+    /// Network connect requests sent by Arke's dialog.
+    net_connects: Mutex<Vec<crate::shell::NetConnect>>,
+    /// Network drives that were disconnected.
+    net_disconnects: Mutex<Vec<PathBuf>>,
+    /// Item the drag-out image was built for, and the item count.
+    dragged_images: Mutex<Vec<Option<(PathBuf, usize)>>>,
+    /// Commands run from the path bar (command line, folder).
+    ran: Mutex<Vec<(String, PathBuf)>>,
+    /// Folders a terminal was opened in.
+    terminals: Mutex<Vec<PathBuf>>,
+    /// When dragging out to another app, simulate dragging back into Arke.
+    drag_returns: std::sync::atomic::AtomicBool,
+    /// Another program's window is on top of Arke at the cursor.
+    covered: std::sync::atomic::AtomicBool,
+    /// For each drag out, whether it was handed over after a lost press (`Shell::drag_out`).
+    dragged_out_after_lost_press: Mutex<Vec<bool>>,
+    /// Extra places (e.g. Downloads pointing at a temp folder).
+    extra_places: Mutex<Vec<Place>>,
+    /// Drag images built (request, whether a cached thumbnail existed).
+    drag_image_requests: Mutex<Vec<(crate::shell::DragImageRequest, bool)>>,
+    /// Current disk (free, total).
+    disk_free: Mutex<Vec<(PathBuf, (u64, u64))>>,
+    /// Shortcut targets (path, whether it's a folder).
+    shortcuts: Mutex<Vec<(PathBuf, PathBuf, bool)>>,
+    /// Cloud file "keep on device" / "free up space" calls.
+    cloud_pins: Mutex<Vec<(Vec<PathBuf>, crate::shell::CloudPin)>>,
+    /// Create-shortcut requests (sources, destination).
+    shortcuts_made: Mutex<Vec<(Vec<PathBuf>, PathBuf)>>,
+    /// Windows' recent files list, newest first, and the limit Arke asked for.
+    recent: Mutex<Vec<crate::home::RecentFile>>,
+    recent_limit: Mutex<Option<usize>>,
+    /// Windows' "Show recently used files" is off.
+    recent_off: std::sync::atomic::AtomicBool,
+    /// What the next file dialogs return (`None` is Cancel), and the requests they got.
+    picks: Mutex<Vec<Option<PathBuf>>>,
+    pick_requests: Mutex<Vec<crate::shell::PickRequest>>,
+    /// PDF pages rendered.
+    pdf_renders: Mutex<Vec<PdfRenderCall>>,
+    /// What `cloud_scan` reports, and the folders and items it was asked about.
+    cloud: Mutex<crate::shell::CloudScan>,
+    cloud_scans: Mutex<Vec<(PathBuf, Vec<Arc<str>>)>>,
+    /// Items `cloud_verify` finds to be placeholders although they listed as plain ones.
+    cloud_placeholders: Mutex<Vec<Arc<str>>>,
+    /// What panes told the shell they show (`None`: left), and the last visit's callbacks.
+    folder_visits: Mutex<Vec<(u64, Option<PathBuf>)>>,
+    /// Panes whose announced folder was shown again (F5).
+    folder_revisits: Mutex<Vec<u64>>,
+    visit_changed: Mutex<Option<Box<dyn Fn() + Send>>>,
+    visit_select: Mutex<Option<SelectCallback>>,
+    /// Network probe handed to the directory service (servers and their shares).
+    net_probe: Mutex<Option<Arc<dyn arke_core::net::NetProbe>>>,
+    /// Items deletes fail on: why, and the programs holding them.
+    fail_delete: Mutex<Vec<(PathBuf, FailReason, Vec<crate::shell::Holder>)>>,
+    /// Items a copy or move refuses for lack of permission, as into a folder only administrators
+    /// may change: the operation stops with them, nothing done.
+    deny_settled: Mutex<Vec<PathBuf>>,
+    /// Drives (or folders) without a Recycle Bin: nothing under them has one.
+    no_bin: Mutex<Vec<PathBuf>>,
+    /// Programs started (program, command line after it), for the external copy and preview
+    /// programs.
+    program_runs: Mutex<Vec<(PathBuf, String)>>,
+    /// Starting a program fails, as when its exe is gone (it is still recorded).
+    program_fails: std::sync::atomic::AtomicBool,
+    /// Lines written to named pipes (pipe, line), for the external preview program.
+    pipe_writes: Mutex<Vec<(String, String)>>,
+    /// No pipe exists, as when its program isn't running (writes are still recorded).
+    pipe_missing: std::sync::atomic::AtomicBool,
+    /// Files Windows' "Choose another app" dialog was opened for.
+    chose_app: Mutex<Vec<PathBuf>>,
+    /// Attribute changes asked for (paths, bits set, bits cleared); they fail while
+    /// `fail_attributes` is set.
+    attribute_calls: Mutex<Vec<(Vec<PathBuf>, u32, u32)>>,
+    fail_attributes: std::sync::atomic::AtomicBool,
+    /// The program every file opens with; Windows' "Choose another app" dialog makes it Paint.
+    app_name: Mutex<Option<String>>,
+    /// Files with the internet mark, and the ones it was removed from.
+    blocked: Mutex<Vec<PathBuf>>,
+    unblocked: Mutex<Vec<PathBuf>>,
+    /// Windows' own Properties window was asked for these items.
+    native_properties: Mutex<Vec<Vec<PathBuf>>>,
+    /// Drives holding a blank disc.
+    blank_discs: Mutex<Vec<PathBuf>>,
+    /// Drives handed to File Explorer (`hand_drive_to_explorer`).
+    pub(crate) handed_drives: Mutex<Vec<PathBuf>>,
+    /// Operations run as administrator ("Continue as administrator", #586).
+    elevated: Mutex<Vec<crate::shell::SettledOp>>,
+    /// Copies and moves run as settled with the user (`Shell::file_op_settled`).
+    settled: Mutex<Vec<crate::shell::SettledOp>>,
+    /// Items a copy or move leaves out because the destination can't keep some of their
+    /// properties (an exFAT drive, #613), unless it runs without them
+    /// (`SettledOp::drop_properties`).
+    lose_properties: Mutex<Vec<PathBuf>>,
+    /// Copies and moves that reached `file_op_tracked` without being settled first: those are
+    /// what Windows could have asked about. Arke itself never sends one.
+    unsettled: Mutex<Vec<FileOp>>,
+    /// Asking for administrator permission can help (`Shell::can_elevate`).
+    elevation: std::sync::atomic::AtomicBool,
+    /// While set, an operation run as administrator reports its first item done and waits for a
+    /// message on it, or for its cancel.
+    elevate_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// The system's permission prompt is answered no: nothing runs as administrator.
+    refuse_elevation: std::sync::atomic::AtomicBool,
+}
+
+impl FakeShell {
+    /// A rename refused like a delete is (`fail_delete` names the item): nothing changes.
+    fn refused_rename(&self, op: &FileOp) -> Option<ShellError> {
+        let FileOp::Rename { path, .. } = op else {
+            return None;
+        };
+        let failing = self.fail_delete.lock().clone();
+        let (_, reason, holders) = failing.into_iter().find(|(f, _, _)| f == path)?;
+        self.ops.lock().push(op.clone());
+        let failed = vec![crate::shell::ItemFailure {
+            path: path.clone(),
+            reason,
+            detail: String::new(),
+            holders,
+        }];
+        Some(ShellError::Items { failed })
+    }
+
+    fn ops(&self) -> Vec<FileOp> {
+        self.ops.lock().clone()
+    }
+
+    /// A tracked operation, settled or not.
+    fn tracked(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        let out = self.file_op_undoable(op, owner);
+        if self.counts_done.load(Ordering::Relaxed)
+            && let FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } = op
+        {
+            progress
+                .done
+                .fetch_add(sources.len() as u64, Ordering::Relaxed);
+        }
+        out
+    }
+
+    fn clipboard(&self) -> Option<ClipboardFiles> {
+        self.clipboard.lock().as_ref().map(|(c, _)| c.clone())
+    }
+}
+
+impl Shell for FakeShell {
+    fn quick_access_pinned(&self) -> Option<Vec<PathBuf>> {
+        self.quick_access.lock().clone()
+    }
+
+    fn load_places(&self) -> Vec<Place> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "load_places called on the UI thread"
+        );
+        let mut places = vec![Place {
+            label: "Desktop".into(),
+            path: PathBuf::from(r"C:\home\Desktop"),
+            kind: PlaceKind::Folder(KnownFolder::Desktop),
+        }];
+        places.extend(self.extra_places.lock().iter().cloned());
+        places
+    }
+
+    fn open(&self, path: &Path, sort: Option<SortSpec>) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open called on the UI thread"
+        );
+        self.opened_sorts.lock().push(sort);
+        self.opened.lock().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn open_many(&self, paths: &[PathBuf], sort: Option<SortSpec>) -> Vec<(PathBuf, ShellError)> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_many called on the UI thread"
+        );
+        self.opened_sorts.lock().extend(paths.iter().map(|_| sort));
+        self.opened.lock().extend(paths.iter().cloned());
+        self.opened_batches.lock().push(paths.to_vec());
+        Vec::new()
+    }
+
+    fn expand_env(&self, input: &str) -> String {
+        input
+            .replace("%HOME%", r"C:\home")
+            .replace("%SystemRoot%", r"C:\Windows")
+    }
+
+    fn format_time(&self, _: SystemTime) -> String {
+        "2026-01-01 00:00".into()
+    }
+
+    fn file_op_tracked(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        if matches!(op, FileOp::Copy { .. } | FileOp::Move { .. }) {
+            self.unsettled.lock().push(op.clone());
+        }
+        self.tracked(op, owner, progress)
+    }
+
+    fn file_op_settled(
+        &self,
+        op: &crate::shell::SettledOp,
+        owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op_settled called on the UI thread"
+        );
+        self.settled.lock().push(op.clone());
+        let denied: Vec<_> = {
+            let denying = self.deny_settled.lock();
+            op.items
+                .iter()
+                .filter(|item| denying.contains(&item.source))
+                .map(|item| {
+                    crate::shell::ItemFailure::new(
+                        item.source.clone(),
+                        FailReason::AccessDenied,
+                        String::new(),
+                    )
+                })
+                .collect()
+        };
+        if !denied.is_empty() {
+            return (Err(ShellError::Items { failed: denied }), None);
+        }
+        let losing = self.lose_properties.lock().clone();
+        let (lost, kept): (Vec<_>, Vec<_>) = op
+            .items
+            .iter()
+            .partition(|item| !op.drop_properties && losing.contains(&item.source));
+        if lost.is_empty() {
+            return self.tracked(&op.op, owner, progress);
+        }
+        // As the copy engine does: the rest goes, and those items are not made at all.
+        let (result, undo) = match &op.op {
+            FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } if !kept.is_empty() => {
+                let sources = kept.iter().map(|item| item.source.clone()).collect();
+                let dest = dest.clone();
+                let rest = if op.is_move() {
+                    FileOp::Move { sources, dest }
+                } else {
+                    FileOp::Copy { sources, dest }
+                };
+                self.tracked(&rest, owner, progress)
+            }
+            _ => (Ok(OpOutcome::Done), None),
+        };
+        let failed = lost
+            .into_iter()
+            .map(|item| {
+                crate::shell::ItemFailure::new(
+                    item.source.clone(),
+                    FailReason::PropertiesLost,
+                    String::new(),
+                )
+            })
+            .collect();
+        let result = match result {
+            Ok(OpOutcome::Done) => Err(ShellError::Items { failed }),
+            other => other,
+        };
+        (result, undo)
+    }
+
+    fn can_elevate(&self, _: &[PathBuf]) -> bool {
+        self.elevation.load(Ordering::Relaxed)
+    }
+
+    fn file_op_elevated(
+        &self,
+        op: &crate::shell::SettledOp,
+        _owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op_elevated called on the UI thread"
+        );
+        let items = match &op.op {
+            FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } => sources.len(),
+            FileOp::Delete { paths, .. } => paths.len(),
+            _ => 1,
+        } as u64;
+        if self.refuse_elevation.load(Ordering::Relaxed) {
+            progress.refused.store(true, Ordering::Relaxed);
+            return Ok(OpOutcome::Cancelled);
+        }
+        progress.approved.store(true, Ordering::Relaxed);
+        let gate = self.elevate_gate.lock().clone();
+        if gate.is_some() {
+            // What the copy engine's progress sink reports: its own units, and items as they
+            // finish.
+            progress.work_total.store(4, Ordering::Relaxed);
+            progress.work_done.store(1, Ordering::Relaxed);
+            progress.done.store(1, Ordering::Relaxed);
+        }
+        self.elevated.lock().push(op.clone());
+        if let Some(gate) = gate {
+            // The next item waits on the cancel, as the sink's does.
+            loop {
+                if progress.cancel.load(Ordering::Relaxed) {
+                    return Ok(OpOutcome::Cancelled);
+                }
+                if gate.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    break;
+                }
+            }
+        }
+        progress.done.store(items, Ordering::Relaxed);
+        Ok(OpOutcome::Done)
+    }
+
+    fn file_op(&self, op: &FileOp, _owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op called on the UI thread"
+        );
+        self.ops.lock().push(op.clone());
+        if let Some(hook) = self.on_op.lock().as_ref() {
+            hook(op);
+        }
+        Ok(OpOutcome::Done)
+    }
+
+    fn file_op_undoable(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        use crate::shell::{PutBack, Undo};
+        let put_back = |paths: &[PathBuf], now: &dyn Fn(&Path) -> String| {
+            Undo::PutBack(
+                paths
+                    .iter()
+                    .map(|p| PutBack {
+                        now: now(p),
+                        parent: p.parent().unwrap().to_path_buf(),
+                        name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                    })
+                    .collect(),
+            )
+        };
+        if let Some(refused) = self.refused_rename(op) {
+            return (Err(refused), None);
+        }
+        // Deletes that fail on some items: the rest go, and only they can be undone. Too big for
+        // the Recycle Bin only stops recycling them; deleting them permanently works.
+        if let FileOp::Delete { paths, recycle } = op {
+            let mut failing = self.fail_delete.lock().clone();
+            if !*recycle {
+                failing.retain(|(_, reason, _)| *reason != FailReason::TooBigForBin);
+            }
+            let (bad, good): (Vec<PathBuf>, Vec<PathBuf>) = paths
+                .iter()
+                .cloned()
+                .partition(|p| failing.iter().any(|(f, _, _)| f == p));
+            if !bad.is_empty() {
+                let done = FileOp::Delete {
+                    paths: good.clone(),
+                    recycle: *recycle,
+                };
+                // The operation as asked; only the items that went change the file system.
+                self.ops.lock().push(op.clone());
+                if !good.is_empty()
+                    && let Some(hook) = self.on_op.lock().as_ref()
+                {
+                    hook(&done);
+                }
+                let undo = (*recycle && !good.is_empty()).then(|| {
+                    put_back(&good, &|p| {
+                        format!(
+                            r"C:\$Recycle.Bin\{}",
+                            p.file_name().unwrap().to_string_lossy()
+                        )
+                    })
+                });
+                let failed = bad
+                    .into_iter()
+                    .map(|path| {
+                        let (_, reason, holders) =
+                            failing.iter().find(|(f, _, _)| *f == path).unwrap().clone();
+                        crate::shell::ItemFailure {
+                            path,
+                            reason,
+                            detail: String::new(),
+                            holders,
+                        }
+                    })
+                    .collect();
+                return (Err(ShellError::Items { failed }), undo);
+            }
+        }
+        let undo = match op {
+            FileOp::Delete {
+                paths,
+                recycle: true,
+            } => Some(put_back(paths, &|p| {
+                format!(
+                    r"C:\$Recycle.Bin\{}",
+                    p.file_name().unwrap().to_string_lossy()
+                )
+            })),
+            FileOp::Delete { recycle: false, .. } => None,
+            FileOp::Move { sources, dest } => Some(put_back(sources, &|p| {
+                dest.join(p.file_name().unwrap())
+                    .to_string_lossy()
+                    .into_owned()
+            })),
+            FileOp::Rename { path, new_name } => Some(put_back(std::slice::from_ref(path), &|p| {
+                p.with_file_name(new_name).to_string_lossy().into_owned()
+            })),
+            FileOp::RenameMany { items } => {
+                let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+                Some(put_back(&paths, &|p| {
+                    let name = &items.iter().find(|(q, _)| q == p).unwrap().1;
+                    p.with_file_name(name).to_string_lossy().into_owned()
+                }))
+            }
+            FileOp::Copy { sources, dest } => Some(Undo::Remove(
+                sources
+                    .iter()
+                    .map(|p| dest.join(p.file_name().unwrap()))
+                    .collect(),
+            )),
+            FileOp::NewFolder { parent, name } | FileOp::NewFile { parent, name } => {
+                Some(Undo::Remove(vec![parent.join(name)]))
+            }
+        };
+        (self.file_op(op, owner), undo)
+    }
+
+    fn net_connect(&self, request: &crate::shell::NetConnect) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "net_connect called on the UI thread"
+        );
+        self.net_connects.lock().push(request.clone());
+        // Fake server: rejects the password "wrong".
+        match &request.credentials {
+            Some((_, password)) if password == "wrong" => {
+                Err(crate::shell::NetError::BadLogin.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn has_recycle_bin(&self, path: &Path) -> bool {
+        // By drive, like Windows: Delete asks once per drive, not per item.
+        !self.no_bin.lock().iter().any(|root| path.starts_with(root))
+    }
+
+    fn net_disconnect(&self, drive: &Path) -> Result<(), ShellError> {
+        self.net_disconnects.lock().push(drive.to_path_buf());
+        Ok(())
+    }
+
+    fn drag_out(
+        &self,
+        paths: &[PathBuf],
+        offers: crate::shell::DragOffers,
+        image: Option<&crate::shell::DragImage>,
+        after_lost_press: bool,
+    ) -> Result<crate::shell::DragOutEnd, ShellError> {
+        self.dragged_out.lock().push(paths.to_vec());
+        self.dragged_out_offers.lock().push(offers);
+        self.dragged_out_after_lost_press
+            .lock()
+            .push(after_lost_press);
+        // Fake image: width holds the item count, pixels hold the path.
+        self.dragged_images.lock().push(image.map(|i| {
+            (
+                PathBuf::from(String::from_utf8_lossy(&i.bgra).into_owned()),
+                i.width as usize,
+            )
+        }));
+        Ok(if self.drag_returns.load(Ordering::Relaxed) {
+            crate::shell::DragOutEnd::Returned
+        } else {
+            crate::shell::DragOutEnd::Finished
+        })
+    }
+
+    fn covered_at_cursor(&self, _owner: Option<WindowRef>) -> bool {
+        self.covered.load(Ordering::Relaxed)
+    }
+
+    fn drag_image(
+        &self,
+        base: Option<arke_core::thumbs::Thumbnail>,
+        request: &crate::shell::DragImageRequest,
+    ) -> Option<crate::shell::DragImage> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "drag_image called on the UI thread"
+        );
+        self.drag_image_requests
+            .lock()
+            .push((request.clone(), base.is_some()));
+        Some(crate::shell::DragImage {
+            width: request.count as u32,
+            height: 1,
+            bgra: request.path.to_string_lossy().as_bytes().to_vec(),
+        })
+    }
+
+    fn undo(
+        &self,
+        undo: &crate::shell::Undo,
+        _owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "undo called on the UI thread"
+        );
+        self.undone.lock().push(undo.clone());
+        Ok(OpOutcome::Done)
+    }
+
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool,
+    ) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle bin read on the UI thread"
+        );
+        self.recycle_listings.fetch_add(1, Ordering::Relaxed);
+        let items = self.recycled.lock().clone();
+        let chunk = match self.recycle_chunk.load(Ordering::Relaxed) {
+            0 => items.len().max(1),
+            n => n,
+        };
+        let gate = self.recycle_gate.lock().clone();
+        for (ix, batch) in items.chunks(chunk).enumerate() {
+            if ix > 0
+                && let Some(gate) = &gate
+                && gate.recv_timeout(Duration::from_secs(20)).is_err()
+            {
+                break;
+            }
+            if !found(batch.to_vec()) {
+                return Ok(());
+            }
+        }
+        let error = self.recycle_error.lock().clone();
+        match error {
+            Some(why) => Err(ShellError::Io(std::io::Error::other(why))),
+            None => Ok(()),
+        }
+    }
+
+    fn recycle_restore(
+        &self,
+        items: &[crate::shell::RecycledItem],
+        _owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_restore called on the UI thread"
+        );
+        self.recycled.lock().retain(|kept| !items.contains(kept));
+        self.undone.lock().push(crate::shell::Undo::PutBack(
+            items
+                .iter()
+                .map(|item| crate::shell::PutBack {
+                    now: item.now.clone(),
+                    parent: item.from.clone(),
+                    name: item.name.clone(),
+                })
+                .collect(),
+        ));
+        Ok(OpOutcome::Done)
+    }
+
+    fn recycle_purge(
+        &self,
+        items: &[crate::shell::RecycledItem],
+        progress: &crate::shell::OpProgress,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_purge called on the UI thread"
+        );
+        progress
+            .work_total
+            .store(items.len() as u64, Ordering::Relaxed);
+        let failing = self.fail_delete.lock().clone();
+        let gate = self.purge_gate.lock().clone();
+        let mut failed = Vec::new();
+        for item in items {
+            if let Some(gate) = &gate {
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+            }
+            if progress.cancel.load(Ordering::Relaxed) {
+                return Ok(OpOutcome::Cancelled);
+            }
+            let shown = item.from.join(&item.name);
+            if let Some((_, reason, holders)) = failing.iter().find(|(p, _, _)| *p == shown) {
+                failed.push(crate::shell::ItemFailure {
+                    path: shown,
+                    reason: *reason,
+                    detail: String::new(),
+                    holders: holders.clone(),
+                });
+            } else {
+                self.recycled.lock().retain(|kept| kept != item);
+                self.purged.lock().push(item.name.clone());
+                progress.done.fetch_add(1, Ordering::Relaxed);
+            }
+            progress.work_done.fetch_add(1, Ordering::Relaxed);
+        }
+        if failed.is_empty() {
+            Ok(OpOutcome::Done)
+        } else {
+            Err(ShellError::Items { failed })
+        }
+    }
+
+    fn set_clipboard_files(&self, files: &ClipboardFiles) -> Result<u32, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.clipboard.lock() = Some((files.clone(), seq));
+        *self.remote_clipboard.lock() = None;
+        Ok(seq)
+    }
+
+    fn set_clipboard_remote(
+        &self,
+        items: &Arc<crate::remote_shell::RemoteItems>,
+    ) -> Result<u32, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Virtual files only: no paths on the clipboard.
+        *self.clipboard.lock() = None;
+        *self.remote_clipboard.lock() = Some((Arc::clone(items), seq));
+        Ok(seq)
+    }
+
+    fn clipboard_is_remote(&self, seq: u32) -> bool {
+        self.remote_clipboard
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, s)| *s == seq)
+    }
+
+    fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        Ok(self.clipboard.lock().clone())
+    }
+
+    fn clipboard_virtual_files(&self) -> Result<Option<crate::platform::VirtualDrop>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        let data = self.virtual_clipboard.lock().as_ref().map(|d| d.0.clone());
+        data.map(|d| crate::platform::VirtualDrop::take(&d))
+            .transpose()
+            .map_err(ShellError::from)
+    }
+
+    fn clear_clipboard_if(&self, seq: u32) {
+        let mut clip = self.clipboard.lock();
+        let mut remote = self.remote_clipboard.lock();
+        let files = clip.as_ref().is_some_and(|(_, s)| *s == seq);
+        let items = remote.as_ref().is_some_and(|(_, s)| *s == seq);
+        if files || items {
+            *clip = None;
+            *remote = None;
+            drop((clip, remote));
+            // Bumped outside the lock, like `set_clipboard_files`.
+            self.seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn clipboard_seq(&self) -> u32 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    fn clipboard_has_files(&self) -> bool {
+        self.clipboard.lock().is_some()
+            || self.remote_clipboard.lock().is_some()
+            || self.virtual_clipboard.lock().is_some()
+    }
+
+    fn is_local_disk(&self, path: &Path) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "is_local_disk called on the UI thread"
+        );
+        path.starts_with(r"C:\")
+    }
+
+    fn is_fixed_disk(&self, path: &Path) -> bool {
+        self.is_local_disk(path)
+    }
+
+    fn shell_menu(
+        &self,
+        paths: &[PathBuf],
+        background: bool,
+        extended: bool,
+    ) -> Result<crate::shell::ShellMenu, ShellError> {
+        use crate::shell::ShellMenuEntry as E;
+        self.menu_extended.lock().push(extended);
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "shell menu read on the UI thread"
+        );
+        let gate = self.menu_gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        if background {
+            self.background_menus.lock().push(paths.to_vec());
+        } else {
+            self.system_menus.lock().push(paths.to_vec());
+        }
+        let verb_item = |id, label: &str, verb: Option<&str>| E::Item {
+            access: None,
+            id,
+            verb: verb.map(Into::into),
+            label: label.into(),
+            enabled: true,
+            checked: false,
+            default: false,
+            icon: None,
+        };
+        let item = |id, label: &str| verb_item(id, label, None);
+        // "Open" and "Copy" duplicate Arke's own items (matched by verb), so they're dropped
+        // along with the extra separator.
+        let mut entries = vec![
+            verb_item(4, "Open", Some("open")),
+            E::Separator,
+            item(1, "Compress with 7-Zip"),
+            E::Separator,
+            E::Submenu {
+                access: None,
+                label: "Send to".into(),
+                enabled: true,
+                icon: None,
+                children: vec![item(2, "Desktop"), item(3, "Mail recipient")],
+                lazy: None,
+            },
+            E::Separator,
+            verb_item(5, "Copy", Some("Copy")),
+        ];
+        entries.extend(self.extra_menu.lock().iter().cloned());
+        entries.extend(
+            self.lazy_submenus
+                .lock()
+                .iter()
+                .enumerate()
+                .map(|(ix, (label, _))| E::Submenu {
+                    access: None,
+                    label: label.clone(),
+                    enabled: true,
+                    icon: None,
+                    children: Vec::new(),
+                    lazy: u32::try_from(ix).ok(),
+                }),
+        );
+        Ok(crate::shell::ShellMenu {
+            session: 7 + self
+                .shell_sessions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            entries,
+            partial: self.partial_menu.load(std::sync::atomic::Ordering::Relaxed),
+            filling: self.filling_menu.lock().clone(),
+        })
+    }
+
+    fn fill_shell_submenu(
+        &self,
+        session: u64,
+        index: u32,
+    ) -> Result<Vec<crate::shell::ShellMenuEntry>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "submenu filled on the UI thread"
+        );
+        let gate = self.fill_gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        self.submenus_filled.lock().push((session, index));
+        self.lazy_submenus
+            .lock()
+            .get(index as usize)
+            .map(|(_, children)| children.clone())
+            .ok_or(ShellError::MenuExpired)
+    }
+
+    fn invoke_shell_menu(
+        &self,
+        session: u64,
+        id: u32,
+        _client_point: (i32, i32),
+        _owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "shell menu command run on the UI thread"
+        );
+        self.shell_invoked.lock().push((session, id));
+        Ok(())
+    }
+
+    fn release_shell_menu(&self, session: u64) {
+        self.shell_released.lock().push(session);
+    }
+
+    fn shell_menu_kind(&self, _paths: &[PathBuf], background: bool) -> Option<String> {
+        assert!(!arke_core::fs::is_ui_thread());
+        Some(
+            if background {
+                r"Directory\Background"
+            } else {
+                ".txt"
+            }
+            .into(),
+        )
+    }
+
+    fn packaged_item_types(&self, clsid: &str) -> Vec<String> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.packaged_types
+            .lock()
+            .iter()
+            .filter(|(c, _)| c.eq_ignore_ascii_case(clsid))
+            .flat_map(|(_, t)| t.clone())
+            .collect()
+    }
+
+    fn packaged_commands(&self, kind: &str) -> Vec<String> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.packaged_types
+            .lock()
+            .iter()
+            .filter(|(_, types)| crate::shell::kind_matches(types, kind))
+            .map(|(clsid, _)| clsid.clone())
+            .collect()
+    }
+
+    fn shell_menu_handlers(
+        &self,
+        _paths: &[PathBuf],
+        _background: bool,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        Ok(self
+            .extensions
+            .lock()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect())
+    }
+
+    fn shell_menu_handler(
+        &self,
+        _paths: &[PathBuf],
+        _background: bool,
+        _extended: bool,
+        handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(crate::shell::ShellMenu, Duration), ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        // A source this shell doesn't have (Send To, asked for on every menu) answers at once,
+        // so a gated test's messages go to the sources it set up.
+        if !self.extensions.lock().iter().any(|(h, _)| h == handler) {
+            return Err(ShellError::Unsupported);
+        }
+        let gate = self.part_gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        let extensions = self.extensions.lock();
+        let at = extensions
+            .iter()
+            .position(|(h, _)| h == handler)
+            .ok_or(ShellError::Unsupported)?;
+        self.extensions_read.lock().push(handler.name.clone());
+        Ok((
+            crate::shell::ShellMenu {
+                session: 100 + at as u64,
+                entries: extensions[at].1.clone(),
+                partial: self.partial_extensions.lock().contains(&handler.name),
+                filling: Vec::new(),
+            },
+            Duration::from_millis(5),
+        ))
+    }
+
+    fn open_terminal(&self, dir: &Path) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_terminal called on the UI thread"
+        );
+        self.terminals.lock().push(dir.to_path_buf());
+        Ok(())
+    }
+
+    fn run_in(&self, command_line: &str, dir: &Path) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "run_in called on the UI thread"
+        );
+        self.ran
+            .lock()
+            .push((command_line.to_string(), dir.to_path_buf()));
+        Ok(())
+    }
+
+    fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        *self.clipboard_text.lock() = Some(text.to_owned());
+        Ok(())
+    }
+
+    fn disk_spaces(&self, roots: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "disk space queried on the UI thread"
+        );
+        self.disk_free
+            .lock()
+            .iter()
+            .filter(|(root, _)| roots.contains(root))
+            .cloned()
+            .collect()
+    }
+
+    fn shortcut_target(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "shortcut target read on the UI thread"
+        );
+        self.shortcuts
+            .lock()
+            .iter()
+            .find(|(link, _, _)| link == path)
+            .map(|(_, target, dir)| (target.clone(), *dir))
+    }
+
+    fn shell_drop_handlers(
+        &self,
+        _folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        Ok(self
+            .drop_handlers
+            .lock()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect())
+    }
+
+    fn shell_drop_handler(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+        handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(crate::shell::ShellMenu, Duration), ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        let handlers = self.drop_handlers.lock();
+        let at = handlers
+            .iter()
+            .position(|(h, _)| h == handler)
+            .ok_or(ShellError::Unsupported)?;
+        self.drop_menus_read
+            .lock()
+            .push((paths.to_vec(), folder.to_path_buf()));
+        Ok((
+            crate::shell::ShellMenu {
+                session: 200 + at as u64,
+                entries: handlers[at].1.clone(),
+                partial: false,
+                filling: Vec::new(),
+            },
+            Duration::from_millis(5),
+        ))
+    }
+
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "a program started on the UI thread"
+        );
+        self.programs_run
+            .lock()
+            .push((program.to_path_buf(), files.to_vec()));
+        Ok(())
+    }
+
+    fn create_shortcuts(
+        &self,
+        sources: &[PathBuf],
+        dest: &Path,
+    ) -> Result<Vec<PathBuf>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "shortcuts created on the UI thread"
+        );
+        self.shortcuts_made
+            .lock()
+            .push((sources.to_vec(), dest.to_path_buf()));
+        Ok(Vec::new())
+    }
+
+    fn set_cloud_pin(
+        &self,
+        paths: &[PathBuf],
+        pin: crate::shell::CloudPin,
+    ) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "cloud pin changed on the UI thread"
+        );
+        self.cloud_pins.lock().push((paths.to_vec(), pin));
+        Ok(())
+    }
+
+    fn reveal_in_explorer(&self, path: &Path, select: bool) -> Result<(), ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.revealed.lock().push((path.to_path_buf(), select));
+        Ok(())
+    }
+
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        self.handed_drives.lock().push(root.to_path_buf());
+    }
+
+    fn is_optical(&self, root: &Path) -> bool {
+        self.blank_discs.lock().iter().any(|d| d == root)
+    }
+
+    fn disc_media(&self, root: &Path) -> crate::shell::DiscMedia {
+        assert!(!arke_core::fs::is_ui_thread());
+        if self.blank_discs.lock().iter().any(|d| d == root) {
+            crate::shell::DiscMedia::Blank
+        } else {
+            crate::shell::DiscMedia::NotOptical
+        }
+    }
+
+    fn decode_ansi(&self, bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "run_program called on the UI thread"
+        );
+        self.program_runs
+            .lock()
+            .push((program.to_path_buf(), args.to_string_lossy().into_owned()));
+        if self.program_fails.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
+        Ok(())
+    }
+
+    fn write_pipe(&self, pipe: &str, line: &str) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "write_pipe called on the UI thread"
+        );
+        self.pipe_writes
+            .lock()
+            .push((pipe.to_owned(), line.to_owned()));
+        if self.pipe_missing.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
+        Ok(())
+    }
+
+    fn choose_app(&self, path: &Path, _owner: Option<WindowRef>) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "choose_app called on the UI thread"
+        );
+        self.chose_app.lock().push(path.to_path_buf());
+        *self.app_name.lock() = Some("Paint".into());
+        Ok(())
+    }
+
+    fn file_details(&self, _: &Path) -> crate::shell::FileDetails {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file details read on the UI thread"
+        );
+        crate::shell::FileDetails {
+            accessed: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            size_on_disk: Some(8192),
+        }
+    }
+
+    fn set_attributes(&self, paths: &[PathBuf], set: u32, clear: u32) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "attributes set on the UI thread"
+        );
+        self.attribute_calls
+            .lock()
+            .push((paths.to_vec(), set, clear));
+        if self.fail_attributes.load(Ordering::Relaxed) {
+            return Err(ShellError::Host("access denied".into()));
+        }
+        Ok(())
+    }
+
+    fn is_blocked(&self, path: &Path) -> bool {
+        self.blocked.lock().iter().any(|p| p == path)
+    }
+
+    fn unblock(&self, path: &Path) -> Result<(), ShellError> {
+        self.unblocked.lock().push(path.to_path_buf());
+        self.blocked.lock().retain(|p| p != path);
+        Ok(())
+    }
+
+    fn default_app(&self, _: &Path) -> Option<String> {
+        Some(
+            self.app_name
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "Notepad".into()),
+        )
+    }
+
+    fn volume_info(&self, _: &Path) -> Option<crate::shell::VolumeInfo> {
+        Some(crate::shell::VolumeInfo {
+            label: "Data".into(),
+            file_system: "NTFS".into(),
+            cluster: 4096,
+        })
+    }
+
+    fn show_properties(&self, paths: &[PathBuf], _: Option<WindowRef>) -> Result<(), ShellError> {
+        self.native_properties.lock().push(paths.to_vec());
+        Ok(())
+    }
+
+    /// Every fake PDF has 5 pages; the page is a gray image fitting the box.
+    fn render_pdf(
+        &self,
+        path: &Path,
+        page: u32,
+        max: (u32, u32),
+    ) -> Result<crate::shell::PdfRender, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "render_pdf called on the UI thread"
+        );
+        self.pdf_renders
+            .lock()
+            .push((path.to_path_buf(), page, max));
+        let (width, height) = (max.0.clamp(1, 40), max.1.clamp(1, 40));
+        Ok(crate::shell::PdfRender {
+            pages: 5,
+            image: arke_core::thumbs::Thumbnail {
+                width,
+                height,
+                rgba: vec![200; (width * height * 4) as usize],
+            },
+        })
+    }
+
+    fn net_probe(&self) -> Option<Arc<dyn arke_core::net::NetProbe>> {
+        self.net_probe.lock().clone()
+    }
+
+    /// Items `cloud_placeholders` names are placeholders whatever their attributes say.
+    fn cloud_verify(&self, _: &Path, plain: Vec<Arc<str>>) -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+        let placeholders = self.cloud_placeholders.lock();
+        let not_synced = plain
+            .into_iter()
+            .filter(|name| !placeholders.contains(name))
+            .collect();
+        (not_synced, Vec::new())
+    }
+
+    fn cloud_scan(&self, dir: &Path, items: &[Arc<str>]) -> crate::shell::CloudScan {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "cloud_scan called on the UI thread"
+        );
+        self.cloud_scans
+            .lock()
+            .push((dir.to_path_buf(), items.to_vec()));
+        self.cloud.lock().clone()
+    }
+
+    fn folder_visit(&self, slot: u64, visit: Option<crate::shell::FolderVisit>) {
+        self.folder_visits
+            .lock()
+            .push((slot, visit.as_ref().map(|v| v.dir.clone())));
+        if let Some(visit) = visit {
+            *self.visit_changed.lock() = Some(visit.changed);
+            *self.visit_select.lock() = Some(visit.select);
+        }
+    }
+
+    fn folder_revisit(&self, slot: u64) {
+        self.folder_revisits.lock().push(slot);
+    }
+
+    fn recent_files_enabled(&self) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recent files setting read on the UI thread"
+        );
+        !self.recent_off.load(Ordering::Relaxed)
+    }
+
+    /// Returns the whole fake list, ignoring `limit`, so the page's own cap is tested too.
+    fn recent_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recent files read on the UI thread"
+        );
+        *self.recent_limit.lock() = Some(limit);
+        self.recent.lock().clone()
+    }
+
+    fn pick_file(
+        &self,
+        request: &crate::shell::PickRequest,
+        _owner: Option<WindowRef>,
+    ) -> Result<Option<PathBuf>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file dialog shown on the UI thread"
+        );
+        self.pick_requests.lock().push(request.clone());
+        let mut picks = self.picks.lock();
+        Ok(if picks.is_empty() {
+            None
+        } else {
+            picks.remove(0)
+        })
+    }
+
+    fn file_icon(&self, path: &Path, size: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_icon called on the UI thread"
+        );
+        self.icons.lock().push(path.to_path_buf());
+        Some(arke_core::thumbs::Thumbnail {
+            width: size,
+            height: size,
+            rgba: vec![255; (size * size * 4) as usize],
+        })
+    }
+
+    fn type_icon(&self, ext: &str, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "type_icon called on the UI thread"
+        );
+        self.type_icons.lock().push(ext.to_owned());
+        self.type_icon_sizes.lock().push(px);
+        (ext == "dwg").then(|| arke_core::thumbs::Thumbnail {
+            width: 48,
+            height: 48,
+            rgba: vec![255; 48 * 48 * 4],
+        })
+    }
+
+    fn video_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "video_thumbnail called on the UI thread"
+        );
+        self.video_thumbs.lock().push(path.to_path_buf());
+        let name = path
+            .file_name()
+            .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+        if name.starts_with("unavailable") {
+            return Err(ShellError::Host("can't start".into()));
+        }
+        Ok(
+            (!name.starts_with("broken")).then(|| arke_core::thumbs::Thumbnail {
+                width: max_side,
+                height: max_side * 9 / 16,
+                rgba: vec![128; (max_side * (max_side * 9 / 16) * 4) as usize],
+            }),
+        )
+    }
+
+    fn media_details(
+        &self,
+        path: &Path,
+    ) -> Result<Option<arke_core::media_info::MediaDetails>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "media_details called on the UI thread"
+        );
+        self.detail_reads.lock().push(path.to_path_buf());
+        let name = path
+            .file_name()
+            .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+        Ok((!name.starts_with("silent")).then(|| {
+            arke_core::media_info::MediaDetails::from_raw(1920, 1080, 1_870_000_000, 4_500_000)
+        }))
+    }
+
+    fn open_video(&self, path: &Path, _max: (u32, u32)) -> Option<crate::video_host::VideoSession> {
+        self.videos.open(path)
+    }
+
+    fn icon_resource(
+        &self,
+        path: &Path,
+        index: i32,
+        px: u32,
+    ) -> Option<arke_core::thumbs::Thumbnail> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "icon_resource called on the UI thread"
+        );
+        self.resource_icons
+            .lock()
+            .push((path.to_path_buf(), index, px));
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ico"))
+            .then(|| arke_core::thumbs::Thumbnail {
+                width: px,
+                height: px,
+                rgba: vec![255; (px * px * 4) as usize],
+            })
+    }
+}
+
+fn file(name: &str, size: u64) -> Entry {
+    Entry::new(name, EntryKind::File, size, None, 0)
+}
+
+fn dir(name: &str) -> Entry {
+    Entry::new(name, EntryKind::Dir, 0, None, 0)
+}
+
+fn setup<'a>(
+    cx: &'a mut TestAppContext,
+    fs: Arc<FakeFs>,
+    shell: Arc<FakeShell>,
+    start: &str,
+) -> (Entity<Explorer>, &'a mut VisualTestContext) {
+    arke_core::fs::mark_ui_thread();
+    // The locale is process-wide. Tests run in English, the default, so expected text built
+    // with t!() before this call still matches.
+    rust_i18n::set_locale("en");
+    // Background results wake the foreground task through channels, so the scheduler may park.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::text_input::bind_keys(cx);
+        crate::explorer::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+        crate::palette::bind_keys(cx);
+    });
+    let services = Services {
+        fs,
+        shell,
+        remotes: crate::remote_shell::test_remotes(),
+    };
+    let start = PathBuf::from(start);
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        use gpui::AppContext as _;
+        let view = cx.new(|cx| Explorer::new(services, start, None, Instant::now(), window, cx));
+        // As in the window's own (`Workspace::new`): losing the keyboard fails the test.
+        let focus_lost =
+            cx.on_focus_lost(window, |_, window, _| crate::workspace::focus_lost(window));
+        PaneHost {
+            view,
+            title: crate::explorer::TitleLayout::default(),
+            _focus_lost: focus_lost,
+        }
+    });
+    let view = host.read_with(cx, |host, _| host.view.clone());
+    (view, cx)
+}
+
+/// One pane under the title row with its search box, as the window draws it.
+struct PaneHost {
+    view: Entity<Explorer>,
+    title: crate::explorer::TitleLayout,
+    _focus_lost: gpui::Subscription,
+}
+
+impl gpui::Render for PaneHost {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        let title = self.title.clone();
+        let row = self
+            .view
+            .update(cx, |e, cx| e.render_title_row(&title, window, cx));
+        gpui::div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(gpui::div().flex_1().min_h_0().child(self.view.clone()))
+    }
+}
+
+fn wait_until(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    what: &str,
+    pred: impl Fn(&Explorer) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if view.update(cx, |v, _| pred(v)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Like [`wait_until`] for a predicate that reads more than the pane: its preview is an entity of
+/// its own, read through `cx`.
+fn wait_until_app(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    what: &str,
+    pred: impl Fn(&Explorer, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if view.update(cx, |v, cx| pred(v, cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Like [`wait_until`] for work that streams its results on a timer (content search): the test
+/// clock only moves when asked, so a slow reader thread would leave the stream waiting forever.
+fn wait_until_ticking(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    what: &str,
+    pred: impl Fn(&Explorer) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if view.update(cx, |v, _| pred(v)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn loaded(path: &str) -> impl Fn(&Explorer) -> bool + '_ {
+    move |v| {
+        v.current_path() == Some(Path::new(path)) && v.model.as_ref().is_some_and(|m| m.complete)
+    }
+}
+
+fn names(v: &Explorer) -> Vec<String> {
+    v.model
+        .as_ref()
+        .map_or_else(Default::default, |m| m.entries.iter().map(|e| e.name.to_string()).collect())
+}
+
+fn selected_name(v: &Explorer) -> Option<String> {
+    let view = v.view()?;
+    v.cursor
+        .and_then(|ix| view.get(ix))
+        .map(|e| e.name.to_string())
+}
+
+/// Stands in for a placeholder value so a translated message can be cut to its fixed prefix.
+const MARK: &str = "\u{1}";
+
+/// The part of `message` before `MARK`.
+fn before_mark(message: &str) -> String {
+    message.split(MARK).next().unwrap_or(message).to_owned()
+}
+
+fn selected_names(v: &Explorer) -> Vec<String> {
+    v.view().map_or_else(Default::default, |view| {
+        view.iter()
+            .filter(|e| v.selection.contains(&e.name))
+            .map(|e| e.name.to_string())
+            .collect()
+    })
+}
+
+fn view_names(v: &Explorer) -> Vec<String> {
+    v.view()
+        .map_or_else(Default::default, |view| view.iter().map(|e| e.name.to_string()).collect())
+}
+
+/// Progress center jobs: title and whether finished.
+fn finished_jobs(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    cx.update(|_, cx| {
+        crate::op_center::OpCenter::jobs(cx)
+            .iter()
+            .map(|j| {
+                let done = matches!(j.state, crate::op_center::JobState::Done { .. });
+                (j.title(), done)
+            })
+            .collect()
+    })
+}
+
+fn final_hits(v: &Explorer) -> Vec<String> {
+    v.search
+        .results
+        .as_ref()
+        .filter(|r| !r.searching)
+        .map_or_else(Default::default, |r| r.hits.iter().map(|h| h.rel.to_string()).collect())
+}
+
+fn setup_workspace<'a>(
+    cx: &'a mut TestAppContext,
+    fs: Arc<FakeFs>,
+    start: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    setup_workspace_with(cx, fs, Arc::new(FakeShell::default()), start)
+}
+
+fn setup_workspace_with<'a>(
+    cx: &'a mut TestAppContext,
+    fs: Arc<FakeFs>,
+    shell: Arc<FakeShell>,
+    start: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let services = Services {
+        fs,
+        shell,
+        remotes: crate::remote_shell::test_remotes(),
+    };
+    setup_workspace_services(cx, services, PathBuf::from(start))
+}
+
+fn setup_workspace_services(
+    cx: &mut TestAppContext,
+    services: Services,
+    start: PathBuf,
+) -> (Entity<Workspace>, &mut VisualTestContext) {
+    arke_core::fs::mark_ui_thread();
+    // The locale is process-wide. Tests run in English, the default, so expected text built
+    // with t!() before this call still matches.
+    rust_i18n::set_locale("en");
+    crate::text_input::set_edit_labels(crate::cli::edit_label);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::commands::init(&crate::settings::SettingsStore::global(cx), cx);
+    });
+    cx.add_window_view(move |window, cx| {
+        Workspace::new(
+            services,
+            start,
+            false,
+            None,
+            None,
+            Instant::now(),
+            window,
+            cx,
+        )
+    })
+}
+
+fn tab_paths(ws: &Workspace, cx: &App) -> Vec<Option<PathBuf>> {
+    ws.tab_views()
+        .map(|t| t.read(cx).display_path().map(Path::to_path_buf))
+        .collect()
+}
+
+/// The folders of every pane of every tab, as the session saves them.
+fn all_pane_paths(ws: &Workspace, cx: &App) -> Vec<Vec<PathBuf>> {
+    ws.session_snapshot(cx)
+        .tabs
+        .into_iter()
+        .map(|t| t.panes)
+        .collect()
+}
+
+/// Whether each tab is pinned, in order, as the session saves them.
+fn pinned_tabs(ws: &Workspace, cx: &App) -> Vec<bool> {
+    ws.session_snapshot(cx)
+        .tabs
+        .iter()
+        .map(|t| t.pinned)
+        .collect()
+}
+
+/// The window's tabs as a screen reader reads them, in order: each one's name (a split tab's
+/// titles joined, `a | b`) and whether it is the tab shown.
+fn tabs_read(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let tabs = t!("sidebar.tabs");
+    let Some(list) = screen
+        .with_role("TabList")
+        .find(|l| l.label().starts_with(&*tabs))
+    else {
+        return Vec::new();
+    };
+    list.descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Tab")
+        .map(|n| (n.label().to_owned(), n.selected() == Some(true)))
+        .collect()
+}
+
+/// The names of the window's tabs, in order, as a screen reader reads them. A tab showing a page
+/// is named after the page (Home, Settings...).
+fn tab_names(cx: &mut VisualTestContext) -> Vec<String> {
+    tabs_read(cx).into_iter().map(|(name, _)| name).collect()
+}
+
+/// The page the shown tab shows (Home, Settings, the Recycle Bin, What's new), read from the
+/// tab's name; `None` while it shows a folder.
+fn shown_page(cx: &mut VisualTestContext) -> Option<String> {
+    let pages = [
+        t!("home.title"),
+        t!("settings.title"),
+        t!("recycle.title"),
+        t!("whats_new.title"),
+    ];
+    tabs_read(cx)
+        .into_iter()
+        .find(|(_, shown)| *shown)
+        .map(|(name, _)| name)
+        .filter(|name| pages.iter().any(|p| p == name))
+}
+
+/// Presses the control with `role` named `name`, as a screen reader's "click" does. For a name
+/// that controls of other roles share (a folder's tab, its tree row and its Home card).
+fn press_as(cx: &mut VisualTestContext, role: &str, name: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role(role)
+        .find(|n| n.label() == name)
+        .unwrap_or_else(|| panic!("no {role} named {name:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Click);
+    cx.run_until_parked();
+}
+
+/// Opens the Settings card `title` that expands, as a screen reader does with its header.
+fn expand_card(cx: &mut VisualTestContext, title: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role("Button")
+        .find(|n| n.label() == title)
+        .unwrap_or_else(|| panic!("no card named {title:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Expand);
+    cx.run_until_parked();
+}
+
+/// Shows the Settings category `title`, pressed in the category list.
+fn settings_category(cx: &mut VisualTestContext, title: &str) {
+    press_as(cx, "Tab", title);
+}
+
+/// Clicks the element drawn as `selector` with `modifiers` held.
+fn click_drawn_with(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    modifiers: gpui::Modifiers,
+) {
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"));
+    cx.simulate_click(bounds.center(), modifiers);
+    cx.run_until_parked();
+}
+
+/// A middle click on the element drawn as `selector` (opens a page in a tab behind).
+fn middle_click_drawn(cx: &mut VisualTestContext, selector: &'static str) {
+    use gpui::{Modifiers, MouseButton};
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"))
+        .center();
+    cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Opens Home from the sidebar's Home row; `new_tab`: with Ctrl held, in a new tab.
+fn open_home(cx: &mut VisualTestContext, new_tab: bool) {
+    // Ctrl alone opens it behind (#591): Ctrl+Shift opens it in front.
+    let modifiers = if new_tab {
+        gpui::Modifiers::control_shift()
+    } else {
+        gpui::Modifiers::none()
+    };
+    cx.run_until_parked();
+    // The sidebar collapsed to its column of icons has Home as a button there.
+    if cx.debug_bounds("open-home").is_none() {
+        assert!(
+            !new_tab,
+            "a new tab from the column of icons isn't needed yet"
+        );
+        press_as(cx, "Button", &t!("home.title"));
+        return;
+    }
+    click_drawn_with(cx, "open-home", modifiers);
+}
+
+/// Opens the Recycle Bin from its row in the sidebar (its button in the collapsed one).
+fn open_recycle(cx: &mut VisualTestContext) {
+    let title = t!("recycle.title");
+    screen::connect(cx);
+    let in_tree = screen::Screen::read(cx)
+        .with_role("TreeItem")
+        .any(|n| n.label() == title);
+    press_as(cx, if in_tree { "TreeItem" } else { "Button" }, &title);
+}
+
+/// Closes Settings from the sidebar's Settings row, which closes it while it is shown.
+fn close_settings(cx: &mut VisualTestContext) {
+    click_drawn(cx, "open-settings");
+}
+
+/// A fake bin with `names` (deleted from `C:\o`, newest first in the list), and the open
+/// Recycle Bin page once they are listed, read by a screen reader.
+fn open_recycle_page<'a>(
+    cx: &'a mut TestAppContext,
+    shell: &Arc<FakeShell>,
+    names: &[&str],
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    *shell.recycled.lock() = names
+        .iter()
+        .enumerate()
+        .map(|(ix, name)| crate::shell::RecycledItem {
+            now: format!(r"C:\$Recycle.Bin\S-1\$R{name}"),
+            name: (*name).to_owned(),
+            from: PathBuf::from(r"C:\o"),
+            deleted: Some(std::time::UNIX_EPOCH + Duration::from_secs(1000 - ix as u64)),
+            size: 1,
+            is_dir: false,
+        })
+        .collect();
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(shell), r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    recycle_bin::read_bin(cx);
+    open_recycle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.recycle_for_test()).is_some(),
+        "page should be open"
+    );
+    wait_screen(cx, "items not listed", |cx| {
+        recycle_bin::bin_rows(cx) == names
+    });
+    (ws, cx)
+}
+
+/// Waits until `done` holds for what the window shows.
+fn wait_screen(
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn click_drawn(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// The permanent-delete job in the operation center: (state, items done, items finished of how
+/// many).
+fn purge_job(cx: &mut VisualTestContext) -> Option<(crate::op_center::JobState, u64, u64, u64)> {
+    cx.update(|_, cx| {
+        crate::op_center::OpCenter::jobs(cx)
+            .iter()
+            .rfind(|job| job.verb == "op.delete_permanently")
+            .map(|job| {
+                (
+                    job.state.clone(),
+                    job.done_items(),
+                    job.progress.work_done.load(Ordering::Relaxed),
+                    job.progress.work_total.load(Ordering::Relaxed),
+                )
+            })
+    })
+}
+
+/// Waits for the background drag image.
+fn wait_for_drag_image(cx: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        let ready = cx.update(|_, cx| {
+            cx.try_global::<crate::explorer::PendingDragOut>()
+                .is_some_and(|p| p.image.is_some())
+        });
+        if ready {
+            return;
+        }
+        assert!(Instant::now() < deadline, "drag image was not built");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_watcher(fs: &FakeFs, dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fs.watcher_count(dir) == 0 {
+        assert!(Instant::now() < deadline, "watcher did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_shell(what: &str, pred: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !pred() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Like [`wait_shell`] for shell calls the UI starts: keeps the UI going while it waits, since a
+/// busy machine may not have reached the call yet.
+fn wait_shell_in(cx: &mut VisualTestContext, what: &str, pred: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if pred() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A folder listed a moment ago (a tree folder expanded to create in it) is watched from a
+/// thread of its own: give it a moment to start, as Windows' watcher would have, so the change
+/// isn't lost. Folders nobody watches just wait a little.
+fn settle_watcher(fs: &FakeFs, dir: &Path) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while fs.watcher_count(dir) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Simulates IFileOperation's effect on the file system and sends watcher events.
+fn apply_to_fake_fs(fs: &Arc<FakeFs>, shell: &FakeShell) {
+    let fs = Arc::clone(fs);
+    *shell.on_op.lock() = Some(Box::new(move |op| match op {
+        FileOp::Delete { paths, .. } => {
+            for p in paths {
+                let (dir, name) = (
+                    p.parent().unwrap(),
+                    p.file_name().unwrap().to_str().unwrap(),
+                );
+                fs.remove(dir, name);
+                fs.emit_changed(dir, &[name]);
+            }
+        }
+        FileOp::NewFolder { parent, name } => {
+            settle_watcher(&fs, parent);
+            fs.add_entry(
+                parent,
+                Entry::new(name.as_str(), EntryKind::Dir, 0, None, 0),
+            );
+            fs.emit_changed(parent, &[name.as_str()]);
+        }
+        FileOp::NewFile { parent, name } => {
+            settle_watcher(&fs, parent);
+            fs.add_file(parent, name, 0);
+            fs.emit_changed(parent, &[name.as_str()]);
+        }
+        FileOp::Rename { path, new_name } => {
+            let dir = path.parent().unwrap();
+            let old = path.file_name().unwrap().to_str().unwrap();
+            fs.remove(dir, old);
+            fs.add_file(dir, new_name, 1);
+            fs.emit_changed(dir, &[old, new_name]);
+        }
+        FileOp::RenameMany { items } => {
+            for (path, new_name) in items {
+                let dir = path.parent().unwrap();
+                let old = path.file_name().unwrap().to_str().unwrap();
+                fs.remove(dir, old);
+                fs.add_file(dir, new_name, 1);
+                fs.emit_changed(dir, &[old, new_name]);
+            }
+        }
+        FileOp::Copy { .. } | FileOp::Move { .. } => {}
+    }));
+}
+
+fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn loaded_media(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<(PathBuf, MediaKind)> {
+    view.update(cx, |v, cx| v.media.read(cx).loaded())
+}
+
+fn right_click(view: &Entity<Explorer>, cx: &mut VisualTestContext, row: Option<usize>) {
+    let event = gpui::MouseDownEvent {
+        button: gpui::MouseButton::Right,
+        position: gpui::point(gpui::px(300.), gpui::px(200.)),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| match row {
+            // Item menus open on release, so the press can still become a right-button drag.
+            Some(ix) => {
+                v.on_row_right_down(ix, &event, window, cx);
+                v.right_press_released(event.position, window, cx);
+            }
+            None => v.on_list_right_down(&event, window, cx),
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "ContextMenu lives in a private explorer submodule, so `labels` can't be named by path"
+)]
+fn menu_labels(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    view.update(cx, |v, _| v.context_menu.open.as_ref().map(|m| m.labels()))
+}
+
+fn run_command(view: &Entity<Explorer>, cx: &mut VisualTestContext, command: MenuCommand) {
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.run_menu_command(command, window, cx));
+    });
+    cx.run_until_parked();
+}
+
+/// Every `.rs` file under `dir`, subfolders included, with its path relative to `dir`
+/// (`/`-separated, so `tests.rs` is only the one at the top), sorted.
+fn rust_sources(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+            {
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.push((name, path));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Reads `locales/*.yml` (_version 2): under each `key:`, one line per language.
+fn read_locale_keys(
+    dir: &std::path::Path,
+    defined: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if line.starts_with('#') || line.starts_with("_version") || line.trim().is_empty() {
+                continue;
+            }
+            if !line.starts_with(' ') {
+                current = line.strip_suffix(':').map(str::to_owned);
+                if let Some(key) = &current {
+                    defined.entry(key.clone()).or_default();
+                }
+            } else if let (Some(key), Some((lang, _))) = (&current, line.trim().split_once(':')) {
+                defined.get_mut(key).unwrap().insert(lang.to_owned());
+            }
+        }
+    }
+}
+
+/// Reads the Settings page's own state (it is a view of its own); `None` while it is closed.
+fn read_settings<R>(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&crate::workspace::SettingsPanel, &App) -> R,
+) -> Option<R> {
+    let panel = ws.read_with(cx, |ws, _| ws.settings_panel_for_test())?;
+    Some(panel.read_with(cx, f))
+}
+
+fn settings(cx: &mut VisualTestContext) -> crate::settings::Settings {
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .clone()
+    })
+}
+
+/// Test probe: every `\\` path is on the network and the server offers these shares.
+struct SharesProbe(Vec<arke_core::net::Share>);
+
+impl arke_core::net::NetProbe for SharesProbe {
+    fn unc(&self, path: &Path) -> Option<PathBuf> {
+        path.to_string_lossy()
+            .starts_with(r"\\")
+            .then(|| path.to_path_buf())
+    }
+    fn reach(&self, _server: &str) -> arke_core::net::Reach {
+        arke_core::net::Reach::Up
+    }
+    fn shares(&self, _server: &str) -> std::io::Result<Vec<arke_core::net::Share>> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "shares listed on the UI thread"
+        );
+        Ok(self.0.clone())
+    }
+}
+
+/// A window started at `started_at` that restores `session`; `received`: opened on a request that
+/// arrived then.
+fn cold_window(
+    cx: &mut TestAppContext,
+    fs: Arc<FakeFs>,
+    session: crate::settings::Session,
+    started_at: Instant,
+    received: Option<Instant>,
+) -> (Entity<Workspace>, &mut VisualTestContext) {
+    arke_core::fs::mark_ui_thread();
+    rust_i18n::set_locale("en");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::text_input::bind_keys(cx);
+        crate::explorer::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+    });
+    // Set once per process: a test that set it earlier keeps its time.
+    crate::explorer::mark_process_start(started_at);
+    let services = Services {
+        fs,
+        shell: Arc::new(FakeShell::default()),
+        remotes: crate::remote_shell::test_remotes(),
+    };
+    let start = session.tabs[0].panes[0].clone();
+    cx.add_window_view(move |window, cx| {
+        let mut workspace = Workspace::new(
+            services,
+            start,
+            false,
+            Some(session),
+            None,
+            started_at,
+            window,
+            cx,
+        );
+        if let Some(received) = received {
+            workspace.time_from_request(received);
+        }
+        workspace
+    })
+}
+
+fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
+    crate::settings::SessionTab {
+        panes: vec![PathBuf::from(path)],
+        active_pane: 0,
+        ratio: 0.5,
+        pinned: false,
+        synced: false,
+        home,
+        page: None,
+        other: serde_json::Map::new(),
+    }
+}
+
+/// Folder `C:\r` with `report.docx` and `a.txt`, in a window wide enough for the Details columns.
+fn click_rename_setup(
+    cx: &mut TestAppContext,
+    shell: Arc<FakeShell>,
+) -> (Entity<Explorer>, &mut VisualTestContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        Path::new(r"C:\r"),
+        vec![file("report.docx", 1), file("a.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, shell, r"C:\r");
+    wait_until(cx, &view, "load", loaded(r"C:\r"));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(700.)));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+/// Center of an item's drawn name (`name:<name>`).
+fn name_at(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+    cx.debug_bounds(selector).expect("name drawn").center()
+}
+
+fn renaming(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Option<String> {
+    view.update(cx, |v, _| v.renaming.as_ref().map(|r| r.name.to_string()))
+}
+
+/// Lets the system double-click time pass, after which a pending click-to-rename starts.
+fn past_double_click_time(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(crate::platform::sys::double_click_time() + Duration::from_millis(50));
+    cx.run_until_parked();
+}
