@@ -115,7 +115,7 @@ libc = "0.2"
 libloading = "0.8"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "settings", "global_shortcuts", "open_uri", "network_monitor"] }
-oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
 resvg = { version = "0.49", default-features = false }
 tiny-skia = "0.12"
